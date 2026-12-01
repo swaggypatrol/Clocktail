@@ -38,10 +38,12 @@ public sealed record GpuTarget(string Pci, string Name, uint DeviceId, uint SubS
     string InstanceId, int NvidiaAdapters, int DisplayAdapters)
 {
     public bool Validated => DeviceId == 0x2b8510de;
+    /// <summary>The family its compute capability names; null for an architecture that is not a target.</summary>
+    public GpuFamily? Family => GpuFamilies.FromComputeCapability(Major, Minor);
     public void Validate()
     {
-        if (PciAddress.Parse(Pci) == null || Major != 12 || Minor != 0 || (DeviceId & 0xffff) != 0x10de)
-            throw new NotSupportedException("the target must be an NVIDIA compute capability 12.0 GPU at a verified PCI address");
+        if (PciAddress.Parse(Pci) == null || Family == null || (DeviceId & 0xffff) != 0x10de)
+            throw new NotSupportedException("the target must be an NVIDIA GPU of a supported family (compute capability 12.0 or 8.9) at a verified PCI address");
     }
 
     public static DisplayAdapter Match(IReadOnlyList<DisplayAdapter> present, string pci, uint deviceId, uint subsystemId)
