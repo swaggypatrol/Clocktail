@@ -32,7 +32,7 @@ internal sealed class WindowsGameAccess(GpuManager manager, GpuDevice device, IG
         var address = PciAddress.Parse(identity.Pci)!.Value;
         var apiId = manager.NvApi.GpuPciIdentifiers(device.NvapiHandle);
         if (PciAddress.Parse(pci.BusId) != address || pci.DeviceId != identity.DeviceId || pci.SubSystemId != identity.SubSystemId
-            || manager.Nvml.ComputeCapability(device.NvmlHandle) != (12, 0)
+            || manager.Nvml.ComputeCapability(device.NvmlHandle) != (identity.Major, identity.Minor)
             || manager.NvApi.GpuBusId(device.NvapiHandle) != address.Bus || manager.NvApi.GpuBusSlotId(device.NvapiHandle) != address.Device
             || apiId.DeviceId != identity.DeviceId || apiId.SubSystemId != identity.SubSystemId)
             throw new NotSupportedException("the selected PnP/NVML/NVAPI identity no longer agrees");

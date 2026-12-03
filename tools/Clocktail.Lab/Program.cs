@@ -148,12 +148,13 @@ try
             Clocktail.Hw.GpuTarget.Match(Clocktail.Hw.DisplayInventory.Read(), pci, deviceId, subsystem);
             using var cu = CudaApi.Load(); // identification only: never retain/create a CUDA context
             int device = cu.DeviceByPci(pci);
-            if (Clocktail.Hw.PciAddress.Parse(cu.DevicePciBusId(device)) != address || cu.Attribute(device, 75) != 12 || cu.Attribute(device, 76) != 0)
-                throw new NotSupportedException("CUDA and the selected compute capability 12.0 target disagree");
+            int major = cu.Attribute(device, 75), minor = cu.Attribute(device, 76);
+            if (Clocktail.Hw.PciAddress.Parse(cu.DevicePciBusId(device)) != address || Clocktail.Hw.GpuFamilies.FromComputeCapability(major, minor) == null)
+                throw new NotSupportedException("CUDA and the selected target disagree, or its compute capability is not a supported family");
             var rt = VulkanDevices.List();
             if (VulkanDevices.Refusal(rt, pci) is { } refused || rt.Count == 1 && rt[0].Device != deviceId >> 16)
                 throw new NotSupportedException(VulkanDevices.Refusal(rt, pci) ?? "the Vulkan PCI device ID differs from the card host");
-            Console.WriteLine(JsonSerializer.Serialize(new { verified = true, pci, major = 12, minor = 0 }, LabJson.Options));
+            Console.WriteLine(JsonSerializer.Serialize(new { verified = true, pci, major, minor }, LabJson.Options));
             return 0;
         }
         case "vk-devices":

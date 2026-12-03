@@ -485,7 +485,9 @@ public class GameSessionTests
         Assert.Throws<NotSupportedException>(() => GpuManager.Choose([w.Identity, second], null));
         Assert.Equal(w.Identity, GpuManager.Choose([second, w.Identity], w.Identity.Pci));
         Assert.Throws<NotSupportedException>(() => GpuManager.Choose([w.Identity], "0000:04:00.0"));
-        Assert.Throws<NotSupportedException>(() => GpuManager.Choose([w.Identity with { Major = 8, Minor = 9 }], null));
+        Assert.Throws<NotSupportedException>(() => GpuManager.Choose([w.Identity with { Major = 8, Minor = 6 }], null));
+        var ada = w.Identity with { Major = 8, Minor = 9 };
+        Assert.Equal(ada, GpuManager.Choose([ada], null));
     }
 
     [Fact]
