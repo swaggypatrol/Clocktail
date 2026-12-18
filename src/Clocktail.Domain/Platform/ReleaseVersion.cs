@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Reflection;
 
 namespace Clocktail.Domain.Platform;
 
@@ -8,6 +9,10 @@ namespace Clocktail.Domain.Platform;
 /// </summary>
 public readonly record struct ReleaseVersion(int Major, int Minor, int Patch) : IComparable<ReleaseVersion>
 {
+    /// <summary>The package version, including any preview suffix but omitting Git build metadata.</summary>
+    public static string Current { get; } = typeof(ReleaseVersion).Assembly
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0] ?? "unknown";
+
     public static ReleaseVersion? Parse(string? text)
     {
         var t = text?.Trim();

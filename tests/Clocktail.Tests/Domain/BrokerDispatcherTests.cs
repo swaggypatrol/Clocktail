@@ -1855,33 +1855,49 @@ public class BrokerDispatcherTests : IDisposable
         CurrentLimitsFixture.Install();
         uint policyWord = CurrentLimitsFixture.Word(Slot.PowerPolicyGetControl);
         int at = PolicyTableLayout.ControlLimit(8);
-        var applier = FakeDriver.RequestApplier!;
-        int feWrites = 0;
-        FakeDriver.RequestApplier = (state, req) =>
-        {
-            var next = applier(state, req);
-            if (BitConverter.ToUInt32(req) == Slots.Info(Slot.ClientPwrPoliciesSetControl).Shape!.Value.Word)
-            {
-                feWrites++;   // the firmware follows a request write
-                W(FakeDriver.State[policyWord], at, _requests[0xfe]);
-            }
-            return next;
-        };
         Assert.True(d.Dispatch(new BrokerRequest(BrokerRequest.OpPower, Kind: "fe", Mw: 600_000)).Ok);
         Assert.True(d.Dispatch(new BrokerRequest(BrokerRequest.OpProfile, Kind: "keep")).Ok);
         W(FakeDriver.State[policyWord], at, 575_000);   // the firmware back on the VBIOS default; the request still reads 600
-        feWrites = 0;
+        int sets = FakeDriver.Sets;
 
         var r = d.Dispatch(new BrokerRequest(BrokerRequest.OpProfile, Kind: "apply", Value: "the broker started"));
         Assert.True(r.Ok, r.Error);
-        Assert.Equal(2, feWrites);
+        Assert.Equal(sets + 2, FakeDriver.Sets);
         Assert.Equal(600_000u, _requests[0xfe]);
         Assert.Equal(600_000u, U(FakeDriver.State[policyWord], at));
         Assert.Contains("the card enforced 575 W under a 600 W request", File.ReadAllText(TuningLog.PathBeside(_journal.Path)));
 
-        feWrites = 0;
+        sets = FakeDriver.Sets;
         Assert.True(d.Dispatch(new BrokerRequest(BrokerRequest.OpProfile, Kind: "apply", Value: "again")).Ok);
-        Assert.Equal(0, feWrites);   // the two agree: nothing more is written
+        Assert.Equal(sets, FakeDriver.Sets);   // the two agree: nothing more is written
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_power_request_unverified_after_the_retry_is_not_a_success(bool unreadable)
+    {
+        var broker = Power();
+        _requests[0xfe] = 450_000;
+        CurrentLimitsFixture.Install();
+        var set = FakeDriver.RequestApplier!;
+        FakeDriver.RequestApplier = (state, req) =>
+        {
+            var next = set(state, req);
+            W(FakeDriver.Current(Slot.PowerPolicyGetControl), PolicyTableLayout.ControlLimit(8), 575_000);
+            if (unreadable && FakeDriver.Sets == 2) FakeDriver.State.Remove(CurrentLimitsFixture.Word(Slot.PowerPolicyGetInfo));
+            return next;
+        };
+        new DailyProfile([new(PowerCap.Kind, "fe", "450000")], _host.Now).Save(DailyProfile.PathBeside(_journal.Path));
+        ApproveFixtureDaily();
+
+        var result = broker.Dispatch(new(BrokerRequest.OpProfile, Kind: "apply-power"));
+        Assert.False(result.Ok);
+        Assert.Contains(unreadable ? "unreadable" : "575 W", result.Error);
+        Assert.Contains("450 W", result.Error);
+        Assert.Equal("power", Assert.Single(result.Result!.Value.GetProperty("not_applied").EnumerateArray()).GetProperty("group").GetString());
+        Assert.Equal(2, FakeDriver.Sets);
+        Assert.Equal(450_000u, _requests[0xfe]);
     }
 
     /// <summary>A trial of several items whose later item is refused does not leave the earlier ones on the card: they go
@@ -2303,6 +2319,147 @@ public class BrokerDispatcherTests : IDisposable
             .GetProperty("effective_curve_verified").GetBoolean());
     }
 
+    // #24: P0 still reports +3000 and 18001 MHz after reboot, but arbitration pins memory at 15001.
+    private static void MemoryLimits(uint ceiling, uint floor, string by = "PERF_CF_CONTROLLER_DRAM_MIN")
+    {
+        FakeDriver.Seed(Slot.PerfPerfLimitsGetInfo, b =>
+        {
+            W(b, PerfLimits.Mask, 3);
+            System.Text.Encoding.ASCII.GetBytes(by).CopyTo(b, PerfLimits.NamesAt);
+            System.Text.Encoding.ASCII.GetBytes("BOOST_LOW").CopyTo(b, PerfLimits.NamesAt + PerfLimits.NameStride);
+        });
+        FakeDriver.Seed(Slot.PerfPerfLimitsGetStatus, b =>
+        {
+            W(b, PerfLimits.CeilingsAt + 2 * PerfLimits.DomainStride, ceiling);
+            W(b, PerfLimits.FloorsAt + 2 * PerfLimits.DomainStride, floor);
+            W(b, PerfLimits.FloorsAt + 2 * PerfLimits.DomainStride + 4, 1);
+        });
+    }
+
+    private BrokerDispatcher DailyMemory(bool explicitCurve)
+    {
+        var (broker, _, _, memoryAt) = CoupledP0(shared: true);
+        var table = FakeDriver.State[FakeVf.PstatesWord];
+        W(table, memoryAt - 8, 1); // range, with identical min and max
+        W(table, memoryAt, 3_000_000);
+        W(table, memoryAt + 12, 18_001_000);
+        W(table, memoryAt + 16, 18_001_000);
+        for (int i = 0; i < 127; i++) W(FakeDriver.State[FakeVf.ControlWord], VfLayout.OffsetField(i), 90_000);
+        List<ProfileWrite> writes = [new(ClockOffsets.Kind, "memory", "3000000")];
+        if (explicitCurve) writes.Add(new(VfWrites.Kind, VfWrites.CoreKey, "90000*127"));
+        new DailyProfile(writes, _host.Now).Save(DailyProfile.PathBeside(_journal.Path));
+        ApproveFixtureDaily();
+        return broker;
+    }
+
+    [Theory]
+    [InlineData(true, "start")]
+    [InlineData(false, "load")]
+    public void Matching_memory_offset_pinned_at_stock_is_reapplied_once_without_losing_the_curve(bool explicitCurve, string verb)
+    {
+        var broker = DailyMemory(explicitCurve);
+        MemoryLimits(15_001_000, 15_001_000);
+        var set = FakeDriver.RequestApplier!;
+        var offsets = new List<uint>();
+        FakeDriver.RequestApplier = (state, request) =>
+        {
+            if (U(request, 0) == FakeVf.PstatesWord)
+            {
+                offsets.Add(U(request, 0x28));
+                if (offsets.SequenceEqual([0u, 3_000_000u])) MemoryLimits(18_001_000, 405_000);
+            }
+            return set(state, request);
+        };
+
+        var result = broker.Dispatch(new(BrokerRequest.OpProfile, Kind: verb));
+        Assert.True(result.Ok, result.Error);
+        Assert.Equal([0u, 3_000_000u], offsets);
+        Assert.All(FakeVf.Offsets(), o => Assert.Equal(90_000, o));
+        Assert.False(_sentinel.IsBlocked(out _));
+        Assert.Empty(_journal.Inspect().Items);
+        Assert.Contains("18001 MHz", File.ReadAllText(TuningLog.PathBeside(_journal.Path)));
+        int sets = FakeDriver.Sets;
+        Assert.True(broker.Dispatch(new(BrokerRequest.OpProfile, Kind: "apply")).Ok);
+        Assert.Equal(sets, FakeDriver.Sets);
+    }
+
+    [Fact]
+    public void A_memory_rewrite_that_leaves_the_stock_ceiling_is_reported_as_a_partial_restore()
+    {
+        var broker = DailyMemory(explicitCurve: true);
+        MemoryLimits(15_001_000, 15_001_000);
+        var result = broker.Dispatch(new(BrokerRequest.OpProfile, Kind: "apply"));
+        Assert.False(result.Ok);
+        Assert.True(result.Result!.Value.GetProperty("partial").GetBoolean());
+        Assert.Equal("memory", Assert.Single(result.Result.Value.GetProperty("not_applied").EnumerateArray()).GetProperty("group").GetString());
+        Assert.Contains("15001 MHz", result.Error);
+        Assert.All(FakeVf.Offsets(), o => Assert.Equal(90_000, o));
+        Assert.False(_sentinel.IsBlocked(out _));
+    }
+
+    [Fact]
+    public void A_refresh_that_cannot_step_to_zero_does_not_touch_the_curve()
+    {
+        var broker = DailyMemory(explicitCurve: true);
+        MemoryLimits(15_001_000, 15_001_000);
+        W(FakeDriver.State[FakeVf.PstatesWord], Pstates20Layout.Clock(0, 1) + 0x10, 10_000);
+        var result = broker.Dispatch(new(BrokerRequest.OpProfile, Kind: "apply"));
+        Assert.False(result.Ok);
+        Assert.Contains("driver range", result.Error);
+        Assert.Equal(0, FakeDriver.Sets);
+        Assert.False(_sentinel.IsBlocked(out _));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Rejected_memory_refresh_restores_the_curve_or_preserves_the_recovery_record(bool refuseRollback)
+    {
+        var broker = DailyMemory(explicitCurve: true);
+        MemoryLimits(15_001_000, 15_001_000);
+        var set = FakeDriver.RequestApplier!;
+        int attempts = 0;
+        FakeDriver.RequestApplier = (state, request) =>
+        {
+            if (U(request, 0) == FakeVf.PstatesWord && U(request, 0x28) == 3_000_000 &&
+                (++attempts == 1 || refuseRollback)) return state;
+            return set(state, request);
+        };
+
+        var result = broker.Dispatch(new(BrokerRequest.OpProfile, Kind: "apply"));
+        Assert.False(result.Ok);
+        Assert.Equal(2, attempts);
+        Assert.Equal(refuseRollback, _sentinel.IsBlocked(out _));
+        if (refuseRollback)
+        {
+            Assert.False(result.Result!.Value.GetProperty("partial").GetBoolean());
+            Assert.Contains(_journal.Inspect().Items, i => i.Kind == VfWrites.Kind && i.Original == "90000*127");
+            Assert.Contains(_journal.Inspect().Items, i => i.Key == "memory" && i.Original == "3000000");
+            Assert.Contains("rollback could not be verified", result.Error);
+        }
+        else
+        {
+            Assert.All(FakeVf.Offsets(), o => Assert.Equal(90_000, o));
+            Assert.Empty(_journal.Inspect().Items);
+        }
+    }
+
+    [Theory]
+    [InlineData(17_801_000, 405_000, "CUDA_MAX")]
+    [InlineData(15_001_000, 15_001_000, "CLIENT_LOCK_DRAM_MAX")]
+    [InlineData(15_001_000, 15_001_000, "THERM_POLICY_DRAM")]
+    [InlineData(15_001_000, 405_000, "PERF_CF_CONTROLLER_DRAM_MIN")]
+    [InlineData(16_001_000, 16_001_000, "PERF_CF_CONTROLLER_DRAM_MIN")]
+    [InlineData(0, 0, null)]
+    public void Other_memory_limits_or_missing_readings_never_trigger_a_rewrite(uint ceiling, uint floor, string? by)
+    {
+        var broker = DailyMemory(explicitCurve: false);
+        if (by != null) MemoryLimits(ceiling, floor, by);
+        var result = broker.Dispatch(new(BrokerRequest.OpProfile, Kind: "resume"));
+        Assert.True(result.Ok, result.Error);
+        Assert.Equal(0, FakeDriver.Sets);
+    }
+
     /// <summary>Fake P0 mirroring for Core with a Memory setter that independently clears V/F controls.</summary>
     private (BrokerDispatcher Broker, NvClient Hw, int CoreAt, int MemoryAt) CoupledP0(
         bool shared, bool refuseCore = false, bool refuseMemory = false, bool refuseNonzeroCurve = false,
@@ -2355,7 +2512,8 @@ public class BrokerDispatcherTests : IDisposable
         Slot[] gets = hasVf
             ? [Slot.ClockClientClkVfPointsGetInfo, Slot.ClockClientClkVfPointsGetStatus, Slot.ClockClientClkVfPointsGetControl, Slot.GetPstates20]
             : [Slot.GetPstates20];
-        var hw = new NvClient(FakeDriver.ApiFor(gets, [Slot.ClockClientClkVfPointsSetControl, Slot.SetPstates20]));
+        var hw = new NvClient(FakeDriver.ApiFor([.. gets, Slot.PerfPerfLimitsGetInfo, Slot.PerfPerfLimitsGetStatus],
+            [Slot.ClockClientClkVfPointsSetControl, Slot.SetPstates20]));
         return (new(hw, new Target(_journal, _sentinel, _gpu), _host, canWrite: true, profileApprovals: _approvals), hw, core + 0xc, memory + 0xc);
     }
 

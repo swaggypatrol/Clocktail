@@ -59,28 +59,24 @@ public static class PerfLimits
         return [.. Domains.Select((d, i) => new DomainLimits(d, At(CeilingsAt + i * DomainStride), At(FloorsAt + i * DomainStride)))];
     }
 
-    private static string?[]? _names;
-    private static readonly object Gate = new();
+    /// <summary>After a restart the offset can survive while the memory controller stays pinned exactly
+    /// at the unshifted P0 clock (#24). A live idle clock or a CUDA, thermal or client cap is insufficient.</summary>
+    public static bool StaleMemoryOffset(ClockOffset p0, DomainLimits? memory) =>
+        p0 is { PstateId: 0, DomainId: (uint)ClockDomain.Memory, DeltaKhz: > 0, FixedKhz: { } target } &&
+        memory is { Domain: "memory", Ceiling: { } high, Floor: { } low } &&
+        high.Khz == low.Khz && high.Khz == target - p0.DeltaKhz &&
+        (high.By, low.By) is ("PERF_CF_CONTROLLER_DRAM_MIN", "BOOST_LOW") or ("BOOST_LOW", "PERF_CF_CONTROLLER_DRAM_MIN");
 
-    /// <summary>The arbitration now. The names are read once per process (they belong to the driver).</summary>
+    /// <summary>Resolve limit indices against the same GPU and driver as the status used for the decision.</summary>
     public static IReadOnlyList<DomainLimits> Read(NvClient hw, GpuSession gpu)
     {
-        string?[] names;
-        lock (Gate)
-        {
-            if (_names == null)
-            {
-                var info = NvClient.NewBuffer(Slot.PerfPerfLimitsGetInfo);
-                var ri = hw.Call(gpu, Slot.PerfPerfLimitsGetInfo, info);
-                if (!ri.IsOk) throw new InvalidOperationException($"perf-limit info read failed: {ri}");
-                _names = Names(info);
-            }
-            names = _names;
-        }
+        var info = NvClient.NewBuffer(Slot.PerfPerfLimitsGetInfo);
+        var ri = hw.Call(gpu, Slot.PerfPerfLimitsGetInfo, info);
+        if (!ri.IsOk) throw new InvalidOperationException($"perf-limit info read failed: {ri}");
         var status = NvClient.NewBuffer(Slot.PerfPerfLimitsGetStatus);
         var rs = hw.Call(gpu, Slot.PerfPerfLimitsGetStatus, status);
         if (!rs.IsOk) throw new InvalidOperationException($"perf-limit status read failed: {rs}");
-        return Parse(status, names);
+        return Parse(status, Names(info));
     }
 
     /// <summary>What a limit is, in words, by its family.</summary>

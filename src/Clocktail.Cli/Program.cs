@@ -6,6 +6,7 @@ using Clocktail.Domain;
 using Clocktail.Domain.Broker;
 using Clocktail.Domain.Clocks;
 using Clocktail.Domain.Fan;
+using Clocktail.Domain.Platform;
 using Clocktail.Domain.Power;
 using Clocktail.Domain.Rails;
 using Clocktail.Hw;
@@ -241,7 +242,7 @@ internal static class Program
         if (cmd.Contains("--help")) { Console.WriteLine(Usage); return 0; }
         if (cmd.Contains("--version"))
         {
-            Console.WriteLine(typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "0.0.0");
+            Console.WriteLine(ReleaseVersion.Current);
             return 0;
         }
 

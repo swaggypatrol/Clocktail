@@ -1,4 +1,3 @@
-using System.Reflection;
 using System.Text.Json;
 using Clocktail.Domain.Platform;
 
@@ -15,10 +14,6 @@ public static class UpdateCheck
     public const string Url = "https://registry.npmjs.org/clocktail/latest";
     public const string UpdateCommand = "npx -y clocktail@latest setup";
     public static readonly TimeSpan Every = TimeSpan.FromHours(6), Wait = TimeSpan.FromSeconds(2), Timeout = TimeSpan.FromSeconds(5);
-
-    /// <summary>This server's version ("0.1.4"), from the build stamp.</summary>
-    public static string Current { get; } = typeof(UpdateCheck).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
-        is { } v ? (v.IndexOf('+') is var i and >= 0 ? v[..i] : v) : "unknown";
 
     public static bool Off => Environment.GetEnvironmentVariable("CLOCKTAIL_NO_UPDATE_CHECK") is "1" or "true";
 
@@ -48,7 +43,7 @@ public static class UpdateCheck
         try
         {
             using var http = new HttpClient { Timeout = Timeout };
-            http.DefaultRequestHeaders.UserAgent.ParseAdd($"clocktail-mcp/{Current}");
+            http.DefaultRequestHeaders.UserAgent.ParseAdd($"clocktail-mcp/{ReleaseVersion.Current}");
             using var doc = JsonDocument.Parse(await http.GetStringAsync(Url));
             return doc.RootElement.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
         }
@@ -56,10 +51,14 @@ public static class UpdateCheck
     }
 
     /// <summary>The report row's text: what runs now, and what to do when a newer release is out.</summary>
-    public static (string Now, bool Newer, string Note) Describe(string? latest) =>
-        latest == null
-            ? (Current, false, Off ? "update check off (CLOCKTAIL_NO_UPDATE_CHECK)" : "could not check npm for a newer version")
-            : ReleaseVersion.IsNewer(latest, Current)
-                ? ($"{Current} → {latest} available", true, $"run {UpdateCommand}, then restart your agents; the card and its profiles stay as they are")
-                : ($"{Current} (latest)", false, "up to date");
+    public static (string Now, bool Newer, string Note) Describe(string? latest, string current)
+    {
+        if (ReleaseVersion.Parse(latest) is not { } release)
+            return (current, false, Off ? "update check off (CLOCKTAIL_NO_UPDATE_CHECK)" : "could not verify the latest npm release");
+        if (ReleaseVersion.IsNewer(latest, current))
+            return ($"{current} → {release} available", true, $"run {UpdateCommand}, then restart your agents; the card and its profiles stay as they are");
+        return ReleaseVersion.Parse(current) == release
+            ? ($"{current} (latest)", false, "up to date")
+            : (current, false, $"latest npm release {release}");
+    }
 }

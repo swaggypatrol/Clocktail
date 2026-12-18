@@ -139,5 +139,9 @@ public class VfCurveTests
         Assert.Throws<FormatException>(() => VfOffsets.Decode("1*2*3"));
         Assert.Throws<FormatException>(() => VfOffsets.Decode("0*0"));
         Assert.Throws<FormatException>(() => VfOffsets.Decode("0*256"));
+        Assert.Throws<FormatException>(() => VfOffsets.Decode("0*255,1"));
+        Assert.Throws<FormatException>(() => VfOffsets.Decode("0,1*2147483647"));
+        Assert.Throws<FormatException>(() => VfOffsets.Decode("0*2147483648"));
+        Assert.Throws<FormatException>(() => VfOffsets.Decode("2147483648"));
     }
 }

@@ -1,4 +1,5 @@
 using Clocktail.Domain.Platform;
+using Clocktail.Mcp;
 using Xunit;
 
 namespace Clocktail.Tests.Domain;
@@ -17,4 +18,18 @@ public sealed class ReleaseVersionTests
     [InlineData("0.1.5", "unknown", false)]
     public void Only_a_newer_release_counts(string? latest, string current, bool newer) =>
         Assert.Equal(newer, ReleaseVersion.IsNewer(latest, current));
+
+    [Theory]
+    [InlineData("0.9.9", "0.9.9", "0.9.9 (latest)", false)]
+    [InlineData("0.9.9", "0.9.8", "0.9.8 → 0.9.9 available", true)]
+    [InlineData("0.9.9", "0.9.9-pr.22", "0.9.9-pr.22", false)]
+    [InlineData("0.9.9", "0.0.0-dev", "0.0.0-dev", false)]
+    [InlineData("0.9.9", "0.10.0", "0.10.0", false)]
+    [InlineData("0.0.0-stage", "0.9.9", "0.9.9", false)]
+    public void Only_a_matching_stable_build_is_labelled_latest(string npm, string current, string display, bool newer)
+    {
+        var row = UpdateCheck.Describe(npm, current);
+        Assert.Equal(display, row.Now);
+        Assert.Equal(newer, row.Newer);
+    }
 }

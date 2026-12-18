@@ -89,6 +89,7 @@ public sealed partial class SettingsTools(Card card)
         string? railsError = null;
         try { rails = card.WithDriver(RailsReader.Read); } catch (Exception e) when (Soft(e)) { railsError = e.Message; }
         var session = card.Broker(BrokerRequest.OpExperiment, "show");
+        var clocks = ClockSettings(c);
 
         string json = Out(new
         {
@@ -117,12 +118,12 @@ public sealed partial class SettingsTools(Card card)
                 return new { now_c = t?.TemperatureC, margin_c = t?.TempMarginC, max_operating_c = max, slowdown_c = slow, shutdown_c = shut };
             }),
             power = Section(() => Power(c, t)),
-            clock_offsets = Section(() => P0Offsets(c)),
+            clock_offsets = clocks.Offsets,
             vf_curve = Section(() => Curve(c, rails)),
             rails = Section(() => Rails(c, rails ?? throw new InvalidOperationException(railsError))),
             clock_domains = Section(() => ClockDomains(c, rails, sample)),
             voltage_boost = Section(() => Boost(c)),
-            perf_limits = Section(() => PerfLimitsView(card.WithDriver(PerfLimits.Read))),
+            perf_limits = clocks.Limits,
             clock_ratio = Section(() =>
             {
                 var cr = card.WithDriver(ClockRatio.Read);
@@ -312,7 +313,15 @@ public sealed partial class SettingsTools(Card card)
         };
     }
 
-    private object P0Offsets(Context c)
+    // Reuse the same arbitration sample for the P0 comparison and the full list of limits.
+    private (object? Offsets, object? Limits) ClockSettings(Context? c = null)
+    {
+        IReadOnlyList<DomainLimits>? limits = null;
+        var perf = Section(() => PerfLimitsView(limits = card.WithDriver(PerfLimits.Read)));
+        return (Section(() => P0Offsets(c, limits?.FirstOrDefault(d => d.Domain == "memory"))), perf);
+    }
+
+    private object P0Offsets(Context? c, DomainLimits? memory)
     {
         var p = card.WithDriver(Pstates20Reader.Read);
         object? Entry(ClockDomain d)
@@ -322,11 +331,13 @@ public sealed partial class SettingsTools(Card card)
             return new
             {
                 offset_mhz = e.DeltaKhz / 1000.0,
+                p0_mhz = e.FixedKhz / 1000.0,
+                stale_ceiling_mhz = PerfLimits.StaleMemoryOffset(e, memory) ? memory?.Ceiling?.Mhz : null,
                 min_mhz = e.MinKhz / 1000.0,
                 max_mhz = e.MaxKhz / 1000.0,
                 editable = e.Editable && p.Editable,
-                stock_mhz = Scaled(c.Stock(Clocktail.Domain.Clocks.ClockOffsets.Kind, key, Str(e.DeltaKhz)), 1000),
-                daily_mhz = Scaled(c.Daily(Clocktail.Domain.Clocks.ClockOffsets.Kind, key), 1000),
+                stock_mhz = Scaled(c?.Stock(Clocktail.Domain.Clocks.ClockOffsets.Kind, key, Str(e.DeltaKhz)), 1000),
+                daily_mhz = Scaled(c?.Daily(Clocktail.Domain.Clocks.ClockOffsets.Kind, key), 1000),
             };
         }
         return new { core = Entry(ClockDomain.Core), memory = Entry(ClockDomain.Memory) };
@@ -352,8 +363,7 @@ public sealed partial class SettingsTools(Card card)
         if (offsets.Length == 0) minOff = maxOff = 0;
         int knee = VfShapes.Knee(s, max);
         string now = VfOffsets.Encode(offsets), stock = c.Stock(VfWrites.Kind, VfWrites.CoreKey, now) ?? "", daily = c.Daily(VfWrites.Kind, VfWrites.CoreKey) ?? "";
-        int[]? dailyOffsets = null;
-        try { if (daily.Length > 0) dailyOffsets = VfOffsets.Decode(daily); } catch (FormatException) { }
+        string? core = c.Daily(ClockOffsets.Kind, ClockOffsets.Key(ClockDomain.Core));
         return new
         {
             offsets_khz = now,
@@ -376,8 +386,22 @@ public sealed partial class SettingsTools(Card card)
             stock_offsets_khz = stock.Length == 0 ? null : stock,
             equals_stock = stock.Length == 0 ? (bool?)null : stock == now,
             daily_offsets_khz = daily.Length == 0 ? null : daily,
-            points_off_daily = dailyOffsets == null ? (int?)null : offsets.Where((o, i) => o != dailyOffsets.ElementAtOrDefault(i)).Count(),
+            points_off_daily = PointsOffDaily(s, daily, core),
         };
+    }
+
+    /// <summary>An explicit daily curve owns the point controls. A P0-only daily owns the effective displacement.</summary>
+    public static int? PointsOffDaily(VfCurveSnapshot curve, string? daily, string? core)
+    {
+        if (string.IsNullOrEmpty(daily))
+            return curve.Mode == VfMode.Regional && int.TryParse(core, NumberStyles.AllowLeadingSign, Inv, out int khz)
+                ? VfEffectiveCurve.OffTarget(curve, khz).Count() : null;
+        try
+        {
+            int[] requested = VfOffsets.Decode(daily);
+            return requested.Length == curve.EditableCount ? curve.Points.Count(p => p.OffsetKhz != requested[p.Index]) : null;
+        }
+        catch (FormatException) { return null; }
     }
 
     private static object Rails(Context c, RailsSnapshot s)
@@ -617,6 +641,7 @@ public sealed partial class SettingsTools(Card card)
             approved,
             approvals_unavailable = approvalsUnavailable,
             keeps = writes.Keys,
+            max_clock_mhz = Scaled(writes.GetValueOrDefault($"{ClockLimitWrites.Kind}/{ClockLimitWrites.MaxKey}"), 1000),
             last_change = last,
             kept_on_vbios = keptVbios,
             kept_on_driver = keptDriver,

@@ -1,0 +1,6 @@
+<Project>
+  <!-- release.sh supplies the actual package version for published builds. -->
+  <PropertyGroup>
+    <Version Condition="'$(Version)' == ''">0.0.0-dev</Version>
+  </PropertyGroup>
+</Project>

@@ -769,7 +769,8 @@ public sealed partial class BrokerDispatcher
             ? writing.Writes.Where(only ?? (_ => true)).Where(w => !DailyProfile.TrialOnly(w.Kind, w.Key)).ToList()
             : [];
         bool curveFollows = selected.Any(w => w.Kind == VfWrites.Kind);
-        bool implicitCurve = !curveFollows && _hw.Api.Resolve(Slot.ClockClientClkVfPointsGetInfo) != 0;
+        bool hasVf = _hw.Api.Resolve(Slot.ClockClientClkVfPointsGetInfo) != 0;
+        bool implicitCurve = !curveFollows && hasVf;
         bool implicitCore = implicitDependency && implicitCurve && selected.Any(w => w.Kind == ClockOffsets.Kind &&
             Enum.TryParse<ClockDomain>(w.Key, true, out var domain) && domain == ClockDomain.Core);
         IEnumerable<OwnedItem> putBack = trialStays ? [] : CellsToPutBack(target, writing, whole: only == null, implicitCore);
@@ -791,41 +792,52 @@ public sealed partial class BrokerDispatcher
             // A lock a profile kept before locks were trial-only (0.2.5) stays off: CellsToPutBack released it above.
             foreach (var w in selected)
             {
-                bool preserve = w.Kind == ClockOffsets.Kind && implicitCurve;
-                if (w.Kind == ClockOffsets.Kind && !preserve && CurveAside(target, w.Key, w.Value, curveFollows) is { } aside)
+                if (w.Kind == ClockOffsets.Kind && curveFollows && CurveAside(target, w.Key, w.Value, curveFollows) is { } aside)
                 {
                     applied.AddRange(AppliedOf(aside));
                     if (!aside.Ok) return (new BrokerResponse(false, $"{w.Kind}/{w.Key} did not apply: the curve could not be set aside for it" + (WhyNot(aside) is { } why ? $" ({why})" : ""), Element(new { success = false, path, profile, applied }), aside.Code), w);
                 }
-                // P0-only profiles describe uniform Core displacement. Memory must preserve the curve in force.
-                var r = Dispatch(WriteOf(target, w.Kind, w.Key, w.Value) with
+                // Even with an explicit curve, refreshing an unchanged memory offset can clear every point.
+                var policy = P0CurvePolicy.Ordinary;
+                if (w.Kind == ClockOffsets.Kind && hasVf)
                 {
-                    P0Curve = !preserve ? P0CurvePolicy.Ordinary
-                        : implicitDependency ? P0CurvePolicy.RestoreDailyTarget : P0CurvePolicy.KeepDisplacement,
-                });
+                    if (w.Key == ClockOffsets.Key(ClockDomain.Memory) || implicitDependency) policy = P0CurvePolicy.RestoreDailyTarget;
+                    else if (implicitCurve) policy = P0CurvePolicy.KeepDisplacement;
+                }
+                var r = Dispatch(WriteOf(target, w.Kind, w.Key, w.Value) with { P0Curve = policy });
                 applied.AddRange(AppliedOf(r));
                 if (!r.Ok) return (new BrokerResponse(false, $"{w.Kind}/{w.Key} did not apply" + (WhyNot(r) is { } why ? $": {why}" : ""), Element(new { success = false, path, profile, applied }), r.Code), w);
             }
         // The firmware's board limit must follow the request (BoardWall): a request that reads as the daily wall while the
         // card holds another is written again, a step away and back (a changed value is what was seen to take).
         string? wallNote = null;
-        if (writing is { Suspended: false } && writing.Writes.Where(only ?? (_ => true)).FirstOrDefault(w => w.Kind == PowerCap.Kind && w.Key == PowerCap.Key(PowerRequestKind.Ordinary)) is { } wall
+        if (selected.FirstOrDefault(w => w.Kind == PowerCap.Kind && w.Key == PowerCap.Key(PowerRequestKind.Ordinary)) is { } wall
             && uint.TryParse(wall.Value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var wallMw))
         {
             BoardPowerInfo? board = null;
-            uint? enforced = null;
-            try { board = PowerRequestsReader.ReadBoard(_hw, target.Session); enforced = BoardWall.Enforced(_hw, target.Session, board); }
-            catch (Exception e) when (e is InvalidOperationException or InvalidDataException or ArgumentException) { }
-            if (board != null && enforced is { } held && held != wallMw)
+            uint? Enforced()
             {
-                wallNote = $"the card enforced {held / 1000.0:0.#} W under a {wallMw / 1000.0:0.#} W request: the request was written again";
-                uint away = wallMw - 1000 >= board.MinMw ? wallMw - 1000 : wallMw + 1000;
+                try { return BoardWall.Enforced(_hw, target.Session, board ??= PowerRequestsReader.ReadBoard(_hw, target.Session)); }
+                catch (Exception e) when (!target.Session.Faulted && e is (InvalidOperationException or InvalidDataException or ArgumentException)) { return null; }
+            }
+            if (Enforced() is { } held && held != wallMw && board != null)
+            {
+                wallNote = $"the card enforced {held / 1000.0:0.###} W under a {wallMw / 1000.0:0.###} W request";
+                uint away = wallMw >= board.MinMw + 1000L ? wallMw - 1000 : wallMw + 1000;
                 foreach (var v in new[] { away, wallMw })
                 {
                     var r = Dispatch(WriteOf(target, PowerCap.Kind, wall.Key, v.ToString(System.Globalization.CultureInfo.InvariantCulture)));
                     applied.AddRange(AppliedOf(r));
                     if (!r.Ok) return (new BrokerResponse(false, "the daily wall could not be written again" + (WhyNot(r) is { } why ? $": {why}" : ""), Element(new { success = false, path, profile, applied, wall = wallNote }), r.Code), wall);
                 }
+                var after = Enforced();
+                if (after != wallMw)
+                {
+                    string actual = after is { } mw ? $"{mw / 1000.0:0.###} W" : "unreadable";
+                    return (new BrokerResponse(false, $"firmware power limit {actual} after retry, expected {wallMw / 1000.0:0.###} W",
+                        Element(new { success = false, path, profile, applied, wall = wallNote }), BrokerCode.Failed), wall);
+                }
+                wallNote += ", verified after rewriting the request";
             }
         }
         return (Ok(new { success = true, path, profile, applied, skipped, wall = wallNote }), null);

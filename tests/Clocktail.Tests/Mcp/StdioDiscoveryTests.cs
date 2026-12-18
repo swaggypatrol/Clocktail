@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using Clocktail.Domain.Platform;
 using Clocktail.Mcp;
 
 namespace Clocktail.Tests.Mcp;
@@ -54,6 +55,7 @@ public class StdioDiscoveryTests
                 capabilities = new { },
                 clientInfo = new { name = "offline-discovery-test", version = "1" },
             });
+            Assert.Equal(ReleaseVersion.Current, init.GetProperty("serverInfo").GetProperty("version").GetString());
             Assert.Equal(lite ? ManualTools.LiteInstructions : ManualTools.Instructions, init.GetProperty("instructions").GetString());
             await Send(new { jsonrpc = "2.0", method = "notifications/initialized" });
             var list = await Call(2, "tools/list", new { });

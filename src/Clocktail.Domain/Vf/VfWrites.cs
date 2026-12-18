@@ -35,10 +35,12 @@ public static class VfOffsets
         foreach (var token in s.Split(','))
         {
             var parts = token.Split('*');
-            if (parts.Length > 2) throw new FormatException($"'{token}' is neither an offset nor offset*count");
-            int value = int.Parse(parts[0], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
-            int count = parts.Length == 2 ? int.Parse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture) : 1;
-            if (count < 1 || list.Count + count > VfLayout.MaxPoints) throw new FormatException($"'{token}' repeats an offset {count} times");
+            if (parts.Length > 2 || !int.TryParse(parts[0], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int value))
+                throw new FormatException($"'{token}' is neither an offset nor offset*count");
+            int count = 1;
+            if ((parts.Length == 2 && !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out count))
+                || count < 1 || count > VfLayout.MaxPoints - list.Count)
+                throw new FormatException($"'{token}' has an invalid V/F point count");
             for (int k = 0; k < count; k++) list.Add(value);
         }
         return list.ToArray();

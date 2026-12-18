@@ -290,6 +290,8 @@ public sealed partial class BrokerDispatcher
                             w.TryGetProperty(a, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()! :
                             w.TryGetProperty(b, out var u) && u.ValueKind == JsonValueKind.String ? u.GetString()! : "?";
                         yield return $"{Get("kind", "Kind")}/{Get("key", "Key")}: {Get("before", "Current")} → {Get("after", "Original")} ({Get("outcome", "action")})";
+                        if (w.TryGetProperty("memory_refresh", out var refresh) && refresh.ValueKind == JsonValueKind.String)
+                            yield return refresh.GetString()!;
                     }
         if (r.Result is { } s && s.TryGetProperty("skipped", out var why) && why.ValueKind == JsonValueKind.String) yield return $"Not put on: {why.GetString()}";
         if (r.Result is { } t && t.TryGetProperty("wall", out var wall) && wall.ValueKind == JsonValueKind.String) yield return $"Wall: {wall.GetString()}";

@@ -5,6 +5,7 @@ using System.Text.Json;
 using Clocktail.Domain.Boost;
 using Clocktail.Domain.Clocks;
 using Clocktail.Domain.Fan;
+using Clocktail.Domain.Platform;
 using Clocktail.Domain.Power;
 using Clocktail.Domain.Rails;
 using Clocktail.Domain.Vf;
@@ -56,7 +57,7 @@ public sealed partial class SettingsTools
                 $"Clocktail reads and tunes the {Str(s, "gpu")} only; stress_test's load (nvgwls) picks its own GPU, so check the clock moves when it runs"));
         if (Str(s, "driver") is { } driver && Str(s, "tested_on") is { } tested)
             live.Add(new("🧪", "Tested on", "", $"driver {driver}, VBIOS {Str(s, "vbios")}", "", Info, tested));
-        var (version, newer, versionNote) = UpdateCheck.Describe(updateTask.GetAwaiter().GetResult());
+        var (version, newer, versionNote) = UpdateCheck.Describe(updateTask.GetAwaiter().GetResult(), ReleaseVersion.Current);
         live.Add(new(newer ? "🆕" : "🏷️", "Clocktail", "", version, "", Info, versionNote));
         var chart = CurveChart(s, l);
         string verdict = Verdict(rows.Concat(live).ToList());
@@ -167,10 +168,11 @@ public sealed partial class SettingsTools
             double? now = Num(o, "offset_mhz"), stock = Num(o, "stock_mhz") ?? 0, min = Num(o, "min_mhz"), max = Num(o, "max_mhz");
             if (key == "core" && (now ?? 0) == stock) continue;
             bool inRange = now is { } n && (min is not { } a || n >= a) && (max is not { } b || n <= b);
-            string note = key == "memory"
-                ? "compare clocks in the units reported by each interface"
-                : "the V/F curve is the better tool for the core";
-            rows.Add(new(icon, name, $"{Sg(stock)} MHz", $"{Sg(now)} MHz", Change(now, stock, "MHz"), inRange ? Safe : Look,
+            double? stale = Num(o, "stale_ceiling_mhz");
+            string note = key == "core" ? "the V/F curve is the better tool for the core"
+                : stale != null ? $"memory pinned at {F(stale)} MHz despite a P0 target of {F(Num(o, "p0_mhz"))} MHz"
+                : Num(o, "p0_mhz") is { } p0 ? $"P0 target {F(p0)} MHz" : "compare clocks in the units reported by each interface";
+            rows.Add(new(icon, name, $"{Sg(stock)} MHz", $"{Sg(now)} MHz", Change(now, stock, "MHz"), inRange && stale == null ? Safe : Look,
                 Join(By($"pstates20/{key}"), inRange ? note : "outside the driver's range")));
         }
 
@@ -429,22 +431,50 @@ public sealed partial class SettingsTools
             if (now is not { } n || daily is not { } d) off.Add($"{name} unreadable");
             else if (Math.Abs(n - d) > 0.5) off.Add(signed ? $"{name} {Sg(n)} {unit} (daily {Sg(d)})" : $"{name} {F(n)} {unit} (daily {F(d)})");
         }
-        foreach (var kept in Arr(dp, "keeps"))
+        void CheckCurve()
         {
-            var parts = (kept.ValueKind == JsonValueKind.String ? kept.GetString() : null)?.Split('/', 2);
-            if (parts is not [var kind, var key]) continue;
+            if (Num(s, "vf_curve", "points_off_daily") is not { } n) off.Add("V/F curve unreadable");
+            else if (n > 0) off.Add($"V/F curve ({F(n)} point{(n == 1 ? "" : "s")} off it)");
+        }
+        var keeps = Arr(dp, "keeps").Where(k => k.ValueKind == JsonValueKind.String).Select(k => k.GetString()!).ToList();
+        foreach (var kept in keeps)
+        {
+            if (kept.Split('/', 2) is not [var kind, var key]) continue;
             string name = key.ToUpperInvariant();
             switch (kind)
             {
                 case PowerCap.Kind when key == PowerCap.Key(PowerRequestKind.Ordinary):
-                    Cmp("power limit", Num(s, "power", "limit_w"), Num(s, "power", "daily_w"), "W", signed: false);
+                    var request = Num(s, "power", "limit_w");
+                    var dailyW = Num(s, "power", "daily_w");
+                    Cmp("power limit", request, dailyW, "W", signed: false);
+                    if (request != null && request == dailyW && Num(s, "power", "firmware_w") is { } firmware)
+                        Cmp("firmware power limit", firmware, dailyW, "W", signed: false);
                     break;
                 case ClockOffsets.Kind:
                     Cmp($"{key} offset", Num(s, "clock_offsets", key, "offset_mhz"), Num(s, "clock_offsets", key, "daily_mhz"), "MHz");
+                    if (key == "core" && !keeps.Contains($"{VfWrites.Kind}/{VfWrites.CoreKey}")) CheckCurve();
+                    if (key == "memory" && Num(s, "clock_offsets", key, "stale_ceiling_mhz") is { } ceiling)
+                        off.Add($"memory ceiling {F(ceiling)} MHz (P0 {F(Num(s, "clock_offsets", key, "p0_mhz"))})");
+                    break;
+                case ClockRatio.Kind:
+                    if (Num(s, "clock_ratio", "raw") is not { } raw || Scaled(Str(s, "clock_ratio", "daily_raw"), 1) is not { } ratio)
+                        off.Add("XBAR/core ratio unreadable");
+                    else if (raw != ratio)
+                        off.Add(FormattableString.Invariant($"XBAR/core ratio {raw / 65536:0.#####} (daily {ratio / 65536:0.#####})"));
+                    break;
+                case ClockLimitWrites.Kind when key == ClockLimitWrites.MaxKey:
+                    var cap = Arr(s, "clock_locks").FirstOrDefault(l => Num(l, "entry") == 0);
+                    if (!s.TryGetProperty("clock_locks", out var locks) || locks.ValueKind != JsonValueKind.Array)
+                        off.Add("maximum clock unreadable");
+                    else if (cap.ValueKind == JsonValueKind.Undefined && Num(dp, "max_clock_mhz") is { } max)
+                    {
+                        if (max != 0) off.Add($"maximum clock off (daily {F(max)} MHz)");
+                    }
+                    else
+                        Cmp("maximum clock", Num(cap, "mode") == 2 ? Num(cap, "value") / 1000 : null, Num(dp, "max_clock_mhz"), "MHz", signed: false);
                     break;
                 case VfWrites.Kind:
-                    if (Num(s, "vf_curve", "points_off_daily") is not { } n) off.Add("V/F curve unreadable");
-                    else if (n > 0) off.Add($"V/F curve ({F(n)} point{(n == 1 ? "" : "s")} off it)");
+                    CheckCurve();
                     break;
                 case RailWrites.Kind:
                     foreach (var slot in new[] { "rel", "alt", "ov", "vmin" })
@@ -463,10 +493,13 @@ public sealed partial class SettingsTools
                     Cmp($"{name} current limit", Num(s, "current_limits", key, "limit_a"), Num(s, "current_limits", key, "daily_a"), "A", signed: false);
                     break;
                 case FanPolicyWrites.Kind:
+                case FanStopWrites.Kind:
                     var c = Arr(s, "fans", "curves").FirstOrDefault(x => Num(x, "index") is { } i && i.ToString(Inv) == key);
-                    string? now = c.ValueKind == JsonValueKind.Object ? Str(c, "curve") : null, want = c.ValueKind == JsonValueKind.Object ? Str(c, "daily_curve") : null;
-                    if (now == null || want == null) off.Add($"fan curve {key} unreadable");
-                    else if (now != want) off.Add($"fan curve {key} ({Short(now)}; daily {Short(want)})");
+                    bool band = kind == FanStopWrites.Kind;
+                    string field = band ? "stop_start_c" : "curve", label = band ? "fan stop/start" : "fan curve";
+                    string? now = Str(c, field), want = Str(c, $"daily_{field}");
+                    if (now == null || want == null) off.Add($"{label} {key} unreadable");
+                    else if (now != want) off.Add(band ? $"{label} {key} {now} °C (daily {want})" : $"{label} {key} ({Short(now)}; daily {Short(want)})");
                     break;
             }
         }

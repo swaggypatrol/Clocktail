@@ -30,6 +30,17 @@ public sealed partial class BrokerDispatcher
             var entry = p0.P0(domain) ?? throw new InvalidDataException($"P0 has no {domain} clock entry");
             var initialPlan = Pstates20Rules.Plan(p0, domain, khz);
             if (initialPlan is Mutation.Abort abort) return Fail(abort.Reason, BrokerCode.CannotWrite);
+            bool dailyMemory = req.P0Curve == P0CurvePolicy.RestoreDailyTarget && domain == ClockDomain.Memory && khz > 0;
+            DomainLimits? MemoryLimits()
+            {
+                try { return PerfLimits.Read(hw, gpu).FirstOrDefault(d => d.Domain == "memory"); }
+                catch (InvalidOperationException) when (!gpu.Faulted) { return null; }
+            }
+            bool refresh = dailyMemory && entry.DeltaKhz == khz && entry.FixedKhz != null &&
+                PerfLimits.StaleMemoryOffset(entry, MemoryLimits());
+            if (refresh && Pstates20Rules.Plan(p0, domain, 0) is Mutation.Abort zero)
+                return Fail($"the memory offset cannot be refreshed: {zero.Reason}", BrokerCode.CannotWrite);
+            bool p0Changes = entry.DeltaKhz != khz || refresh;
             int? effectiveTarget = req.P0Curve == P0CurvePolicy.RestoreDailyTarget && domain == ClockDomain.Core ? khz : null;
             if (effectiveTarget != null && before.Mode != VfMode.Regional)
                 return Fail("this daily profile has a P0 core target without an explicit V/F curve; a legacy derived baseline cannot verify its uniform effective target: save an explicit verified curve", BrokerCode.CannotWrite);
@@ -79,13 +90,26 @@ public sealed partial class BrokerDispatcher
                 VfEffectiveCurve.RequireSameCurve(before, actual);
                 if (effectiveTarget is { } targetKhz)
                 {
-                    foreach (var point in actual.Points)
-                        if (Math.Abs(VfEffectiveCurve.Displacement(point) - targetKhz) >= 1_000)
-                            throw new InvalidOperationException($"point {point.Index}: the daily effective Core target {targetKhz} kHz did not verify");
+                    if (VfEffectiveCurve.OffTarget(actual, targetKhz).FirstOrDefault() is { } point)
+                        throw new InvalidOperationException($"point {point.Index}: the daily effective Core target {targetKhz} kHz did not verify");
                 }
                 else if (VfEffectiveCurve.Mismatch(before, actual, delta) is { } mismatch) throw new InvalidOperationException(mismatch);
-                if (Pstates20Reader.Read(hw, gpu).P0(domain)?.DeltaKhz != khz)
+                var current = Pstates20Reader.Read(hw, gpu).P0(domain);
+                if (current?.DeltaKhz != khz)
                     throw new InvalidOperationException("P0 target no longer matches its readback");
+                if (dailyMemory && p0Changes && (refresh || current.FixedKhz != null))
+                {
+                    var limits = MemoryLimits();
+                    // Require positive evidence after the zero-and-back repair. On a normal write a
+                    // missing or unrelated limit alone cannot establish that the offset was dropped.
+                    var expected = refresh ? entry.FixedKhz : current.FixedKhz;
+                    bool unverified = refresh && (limits?.Ceiling?.Khz != expected || current.FixedKhz != expected);
+                    if (unverified || PerfLimits.StaleMemoryOffset(current, limits))
+                    {
+                        string ceiling = limits?.Ceiling is { } c ? $"{c.Mhz:0.###} MHz" : "unreadable";
+                        throw new InvalidOperationException($"memory ceiling {ceiling} after writing the offset, expected {expected / 1000.0:0.###} MHz");
+                    }
+                }
             }
 
             // A bookkeeping error after either hardware proof must leave the sentinel for recovery.
@@ -113,11 +137,10 @@ public sealed partial class BrokerDispatcher
                     state_known = stateKnown, detail = error } },
             }), BrokerCode.Failed);
 
-            bool p0Changes = entry.DeltaKhz != khz;
             VfCurveSnapshot after;
             try
             {
-                bool curveNeedsRepair = effectiveTarget is { } targetKhz && before.Points.Any(p => Math.Abs(VfEffectiveCurve.Displacement(p) - targetKhz) >= 1_000);
+                bool curveNeedsRepair = effectiveTarget is { } targetKhz && VfEffectiveCurve.OffTarget(before, targetKhz).Any();
                 if (p0Changes || curveNeedsRepair)
                 {
                     writer.ClaimOriginal(vfCell, before.Control);
@@ -125,7 +148,8 @@ public sealed partial class BrokerDispatcher
                     // The ordinary P0 path refuses to wipe a nonzero curve. Set it aside through its own rules.
                     if (p0Changes && before.Offsets().Any(o => o != 0))
                         Set(VfWrites.Kind, VfWrites.CoreKey, VfOffsets.Encode(new int[before.EditableCount]));
-                    if (p0Changes) Set(ClockOffsets.Kind, ClockOffsets.Key(domain), khz.ToString(CultureInfo.InvariantCulture));
+                    if (refresh) Set(ClockOffsets.Kind, p0Cell.Key, "0");
+                    if (p0Changes) Set(ClockOffsets.Kind, p0Cell.Key, khz.ToString(CultureInfo.InvariantCulture));
 
                     var native = VfReader.Read(hw, gpu);
                     VfEffectiveCurve.RequireSameCurve(before, native);
@@ -204,7 +228,8 @@ public sealed partial class BrokerDispatcher
                 applied = new object[]
                 {
                     new { kind = p0Cell.Kind, key = p0Cell.Key, before = entry.DeltaKhz.ToString(CultureInfo.InvariantCulture),
-                        after = khz.ToString(CultureInfo.InvariantCulture), outcome = p0Changes ? "Applied" : "NoChange", effective_curve_verified = true },
+                        after = khz.ToString(CultureInfo.InvariantCulture), outcome = p0Changes ? "Applied" : "NoChange", effective_curve_verified = true,
+                        memory_refresh = refresh ? $"memory ceiling restored from {(entry.FreqKhz - khz) / 1000.0:0.###} to {entry.FreqKhz / 1000.0:0.###} MHz" : null },
                     new { kind = VfWrites.Kind, key = VfWrites.CoreKey, before = VfOffsets.Encode(before.Offsets()),
                         after = VfOffsets.Encode(after.Offsets()), outcome = !before.Offsets().SequenceEqual(after.Offsets()) ? "Applied" : "NoChange" },
                 },

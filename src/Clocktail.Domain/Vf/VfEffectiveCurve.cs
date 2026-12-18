@@ -6,6 +6,10 @@ public static class VfEffectiveCurve
     /// <summary>Returns the effective clock shift in kHz relative to the base at this point.</summary>
     public static long Displacement(VfPoint p) => (long)p.EffectiveKhz - p.BaseKhz;
 
+    /// <summary>Compare a uniform Core target with the same rounding tolerance for restore and reporting.</summary>
+    public static IEnumerable<VfPoint> OffTarget(VfCurveSnapshot curve, int targetKhz) =>
+        curve.Points.Where(p => Math.Abs(Displacement(p) - targetKhz) >= 1_000);
+
     /// <summary>Checks that both snapshots refer to the same point mask and voltage axis before comparing clocks.</summary>
     public static void RequireSameCurve(VfCurveSnapshot before, VfCurveSnapshot after)
     {

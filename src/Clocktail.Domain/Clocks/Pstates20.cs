@@ -23,6 +23,9 @@ public sealed record ClockOffset(
 {
     /// <summary>Offset of this entry's delta value inside the structure.</summary>
     public int DeltaOffset => Pstates20Layout.Clock(PstateIndex, ClockIndex) + 0xc;
+
+    /// <summary>A single reported frequency. A variable range cannot establish a target.</summary>
+    public int? FixedKhz => FreqKhz > 0 && (TypeId == 0 || TypeId == 1 && FreqKhz == FreqMaxKhz) ? FreqKhz : null;
 }
 
 public sealed record Pstates20Snapshot(bool Editable, uint NumPstates, uint NumClocks, uint NumBaseVoltages, IReadOnlyList<ClockOffset> Clocks, byte[] Raw)

@@ -103,7 +103,16 @@ internal static class CurrentLimitsFixture
         };
         FakeDriver.RequestApplier = (state, req) =>
         {
-            if (BitConverter.ToUInt32(req) != control) return otherApply != null ? otherApply(state, req) : req;
+            if (BitConverter.ToUInt32(req) != control)
+            {
+                var answer = otherApply != null ? otherApply(state, req) : req;
+                // A normal FE write updates both the request and the board power policy (record 8).
+                int e = PowerRequestsLayout.ControlEntry(0);
+                if (BitConverter.ToUInt32(req) == Word(Slot.ClientPwrPoliciesSetControl) &&
+                    BitConverter.ToUInt32(req, e + 4) == (uint)PowerRequestKind.Ordinary)
+                    Put(FakeDriver.State[control], PolicyTableLayout.ControlLimit(8), BitConverter.ToUInt32(req, e));
+                return answer;
+            }
             var next = (byte[])state.Clone();
             uint mask = BinaryPrimitives.ReadUInt32LittleEndian(req.AsSpan(4));
             for (int i = 0; i < 32; i++)

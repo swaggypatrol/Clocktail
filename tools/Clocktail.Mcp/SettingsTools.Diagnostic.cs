@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using Clocktail.Domain;
+using Clocktail.Domain.Platform;
 using Clocktail.Hw;
 using ModelContextProtocol.Server;
 
@@ -20,13 +21,15 @@ public sealed partial class SettingsTools
         object? held = null, lastCrash = null;
         try { Held(out held, out lastCrash); } catch (Exception e) when (Soft(e)) { held = new { error = e.Message }; }
         var sweep = Section(() => Reads(card.WithDriver(Diagnostics.GetSweep)));
+        // The first 64 bytes of each raw reply omit the P0 memory entry and its effective limits.
+        var clocks = ClockSettings();
         string json = Out(new
         {
             report = "clocktail-diagnostic",
             get_only = true,
             note = "Clocktail changed nothing to make this. It holds the card's identity, the driver and how the driver answered each read; no user names, paths or files.",
             at,
-            clocktail = UpdateCheck.Current,
+            clocktail = ReleaseVersion.Current,
             windows = Environment.OSVersion.Version.ToString(),
             gpu = card.Name,
             vbios = card.Vbios,
@@ -38,6 +41,8 @@ public sealed partial class SettingsTools
             controls = Section(() => Controls.Map(card.WithDriver(Capabilities.Probe), WritePolicySet.Default)
                 .Select(x => new { control = x.Name, tool = x.Tool, can = x.Can, why = x.Why }).ToList()),
             reads = sweep,
+            clock_offsets = clocks.Offsets,
+            perf_limits = clocks.Limits,
             journal_holds = held,
             last_crash = lastCrash,
         });

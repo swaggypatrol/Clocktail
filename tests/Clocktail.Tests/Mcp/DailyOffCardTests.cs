@@ -1,5 +1,7 @@
 using System.Text.Json;
+using Clocktail.Domain.Vf;
 using Clocktail.Mcp;
+using Clocktail.Tests.Domain;
 
 namespace Clocktail.Tests.Mcp;
 
@@ -23,6 +25,93 @@ public class DailyOffCardTests
 
     [Fact]
     public void The_card_on_its_daily_profile_differs_in_nothing() => Assert.Empty(Off(OnCard)!);
+
+    [Fact]
+    public void An_explicit_curve_must_cover_the_same_points_and_takes_precedence_over_core_P0()
+    {
+        var vf = new FakeVf();
+        var ctl = vf.Control();
+        var curve = VfParser.Parse(vf.Info(), vf.Status(ctl), ctl);
+        Assert.Equal(0, SettingsTools.PointsOffDaily(curve, "0*127", "240000"));
+        Assert.Equal(1, SettingsTools.PointsOffDaily(curve, "0*126,15000", null));
+        Assert.Null(SettingsTools.PointsOffDaily(curve, "0*126", null));
+        Assert.Null(SettingsTools.PointsOffDaily(curve, "0*128", null));
+        Assert.Null(SettingsTools.PointsOffDaily(curve, "invalid", null));
+    }
+
+    [Fact]
+    public void A_matching_P0_core_value_cannot_hide_a_lost_effective_curve()
+    {
+        var vf = new FakeVf();
+        var ctl = vf.Control();
+        var curve = VfParser.Parse(vf.Info(), vf.Status(ctl), ctl);
+        Assert.Equal(127, SettingsTools.PointsOffDaily(curve, null, "240000"));
+        Assert.Equal(0, SettingsTools.PointsOffDaily(curve, null, "0"));
+        Assert.Null(SettingsTools.PointsOffDaily(curve with { Mode = VfMode.Legacy }, null, "240000"));
+        const string settings = """
+            {"daily_profile":{"keeps":["pstates20/core"]},"vf_curve":{"points_off_daily":127},
+             "clock_offsets":{"core":{"offset_mhz":240,"daily_mhz":240}}}
+            """;
+        Assert.Equal("V/F curve (127 points off it)", Assert.Single(Off(settings)!));
+        Assert.Single(Off(settings.Replace("\"pstates20/core\"", "\"pstates20/core\",\"vf/core\""))!);
+    }
+
+    [Fact]
+    public void Matching_requests_do_not_hide_a_stale_memory_clock_or_board_limit()
+    {
+        using var doc = JsonDocument.Parse("""
+            {"power":{"limit_w":450,"daily_w":450,"firmware_w":575},
+             "clock_offsets":{"memory":{"offset_mhz":3000,"daily_mhz":3000,"p0_mhz":18001,"stale_ceiling_mhz":15001}},
+             "daily_profile":{"keeps":["power/fe","pstates20/memory"]}}
+            """);
+        var off = SettingsTools.DailyOffCard(doc.RootElement)!;
+        Assert.Contains("firmware power limit 575 W (daily 450)", off);
+        Assert.Contains("memory ceiling 15001 MHz (P0 18001)", off);
+        var rows = SettingsTools.ReportRows(doc.RootElement, JsonSerializer.SerializeToElement(new { }));
+        var memory = Assert.Single(rows, r => r.Name == "Memory offset");
+        Assert.Equal(SettingsTools.Look, memory.Mark);
+        Assert.Contains("15001 MHz", memory.Note);
+        Assert.Equal(SettingsTools.Look, Assert.Single(rows, r => r.Name == "Daily profile").Mark);
+    }
+
+    [Fact]
+    public void A_lower_cuda_ceiling_does_not_imply_a_lost_memory_offset()
+    {
+        Assert.Empty(Off("""
+            {"clock_offsets":{"memory":{"offset_mhz":1758,"daily_mhz":1758,"p0_mhz":15759}},
+             "perf_limits":[{"domain":"memory","ceiling_mhz":15559,"ceiling_by":"CUDA_MAX"}],
+             "daily_profile":{"keeps":["pstates20/memory"]}}
+            """)!);
+    }
+
+    [Fact]
+    public void Daily_comparison_checks_raw_ratio_zero_rpm_band_and_clock_cap()
+    {
+        const string settings = """
+            {"clock_ratio":{"raw":62259,"daily_raw":"62259"},
+             "fans":{"curves":[{"index":1,"stop_start_c":"38:45","daily_stop_start_c":"38:45"}]},
+             "clock_locks":[{"entry":0,"mode":2,"value":2500000}],
+             "daily_profile":{"keeps":["clockratio/msvdd","fanstop/1","clocklimit/max"],"max_clock_mhz":2500}}
+            """;
+        Assert.Empty(Off(settings)!);
+        var off = Off(settings.Replace("62259,", "62258,").Replace("38:45\",", "43:50\",")
+            .Replace("{\"entry\":0,\"mode\":2,\"value\":2500000}", ""))!;
+        Assert.Equal(3, off.Count);
+        Assert.Contains(off, s => s.Contains("XBAR/core ratio"));
+        Assert.Contains(off, s => s.Contains("43:50"));
+        Assert.Contains(off, s => s.Contains("2500"));
+    }
+
+    [Fact]
+    public void Missing_daily_readbacks_are_reported_as_unreadable()
+    {
+        var off = Off("""
+            {"clock_locks":{"error":"no clock table"},
+             "daily_profile":{"keeps":["clockratio/msvdd","fanstop/0","clocklimit/max"],"max_clock_mhz":2300}}
+            """)!;
+        Assert.Equal(3, off.Count);
+        Assert.All(off, s => Assert.Contains("unreadable", s));
+    }
 
     [Fact]
     public void A_card_back_at_stock_after_a_boot_lists_what_is_missing()
