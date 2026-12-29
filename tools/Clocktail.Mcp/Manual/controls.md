@@ -11,6 +11,7 @@ There are no stock clock, voltage, power, fan or offset values to copy from a bu
 ## Trial controls
 | Tool | Changes | Kept by keep_as_daily |
 |---|---|---|
+| `auto_tune` | Working V/F offsets and measured XBAR/SYS offsets. The job leaves a successful trial active. | only with separate approval |
 | `adjust_curve` | V/F offsets in a voltage band | yes |
 | `flatten_curve` | Lower a flat top from the selected voltage | yes |
 | `set_curve` | Whole per-point V/F curve | yes |
@@ -61,7 +62,7 @@ A zero-RPM band (`set_fan_start`) is checked for being one: stop under start, bo
 `stress_test` and `lab_test` judge current settings; `watch` and live tools observe real workloads.
 `tune_memory` and `tune_uncore` use search parameters and measurements, not predefined daily targets. Explicit candidates are not filtered by another card's voltage/clock advice.
 `game_test` is optional local Quake II RTX automation. Jobs are followed with `lab_status` and stopped with `lab_stop`.
-By default `stress_test` and `lab_test` stop only when the card comes within 2 °C of NVIDIA's slowdown point; with a `maxTempC` they also stop there. `game_test` stops only at a `maxTempC` it is given, and the background sweeps (`tune_memory`, `tune_uncore`) make no thermal stop. NVIDIA's own protection stays active throughout.
+By default `stress_test` and `lab_test` stop only when the card comes within 2 °C of NVIDIA's maximum operating temperature; with a `maxTempC` they also stop there. `game_test` stops only at a `maxTempC` it is given, and the background sweeps (`tune_memory`, `tune_uncore`) make no thermal stop. NVIDIA's own protection stays active throughout.
 
 ## User profiles
 `list_presets` and `load_preset` retain their API names for compatibility, but only user-saved profiles are available; the built-in list is empty.

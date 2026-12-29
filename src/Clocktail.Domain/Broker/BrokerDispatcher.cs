@@ -140,6 +140,7 @@ public sealed partial class BrokerDispatcher
 
     /// <summary>Why a GPU looks hung right now (the broker's flight recorder; <see cref="FlightRecorder.HungNow"/>), or null.</summary>
     public Func<string, string?> HungReason { get; set; } = _ => null;
+    public Func<string, bool, IReadOnlyList<FlightSample>> RecentFlight { get; set; } = (_, _) => [];
 
     /// <summary>How the broker's always-on V/F history is doing (written, queued, dropped, a write failing), for ping and
     /// experiment "show"; null where no recorder runs (tests, an older broker answers without the field).</summary>
@@ -253,12 +254,12 @@ public sealed partial class BrokerDispatcher
         return busy;
     }
 
-    /// <summary>Whether the request can change the card, the profile or the experiment: everything but the reads.</summary>
+    /// <summary>Serialize mutations and the multi-read tuning snapshot taken between mutations.</summary>
     private static bool Changes(BrokerRequest req) =>
         req.IsWrite
         || req.Op == BrokerRequest.OpGame
         || req.Op == BrokerRequest.OpProfile && req.Kind is not ("show" or "preview" or "preview-adopt" or "saved")
-        || req.Op == BrokerRequest.OpExperiment && req.Kind is not ("show" or "alive");
+        || req.Op == BrokerRequest.OpExperiment && req.Kind is not ("show" or "alive" or "flight");
 
     private BrokerResponse DispatchOne(BrokerRequest req, bool top)
     {
@@ -268,6 +269,7 @@ public sealed partial class BrokerDispatcher
                 return Ok(new
                 {
                     pong = true, pid = _host.Pid, can_write = _canWrite, gpus = _gpus.Ids, game_protocol = Game.GameSession.Protocol,
+                    tuning_protocol = TuningCard.Protocol,
                     paths = WriteRegistry.All.Select(p => new { kind = p.Kind, keys = p.Keys, values = p.Values, checks_after_write = p.AfterWrite, equal_value_proof = p.ProveEqual != null }),
                     vf_history = HistoryStatusOrNull(),
                     profile_approvals = new { available = _profileApprovals.Unavailable == null, reason = _profileApprovals.Unavailable },
@@ -534,6 +536,19 @@ public sealed partial class BrokerDispatcher
         if (_frames == null) return Fail("this service cannot capture frame rates (it is not the elevated broker)", BrokerCode.CannotWrite);
         switch (req.Kind)
         {
+            case "trial-start":
+            {
+                var trial = Experiment.Load(Experiment.PathBeside(target.Journal.Path))?.Trial;
+                if (trial is not { Id: { Length: > 0 }, JobId: { Length: > 0 }, Ending: null } ||
+                    trial.Id != req.Key || trial.JobId != req.Lease ||
+                    !trial.Change.StartsWith("auto_tune game ", StringComparison.Ordinal))
+                    return Fail("the frame capture needs this job's active game trial", BrokerCode.CannotWrite);
+                var pid = Int(Args(req.Value), "pid");
+                if (pid is not > 0)
+                    return Fail("trial capture needs a positive process ID", BrokerCode.BadRequest);
+                var dir = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(target.Journal.Path))!, "fps");
+                return Ok(_frames.StartTrial(dir, pid.Value));
+            }
             case "start":
             {
                 var a = Args(req.Value);

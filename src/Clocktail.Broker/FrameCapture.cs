@@ -29,7 +29,11 @@ internal sealed class FrameCapture : IFrameCapture
 
     private static string Exe => Path.Combine(AppContext.BaseDirectory, ExeName);
 
-    public object Start(string dir, int seconds, string? process)
+    public object Start(string dir, int seconds, string? process) => Start(dir, seconds, process, null);
+
+    public object StartTrial(string dir, int pid) => Start(dir, GameBenchmark.CaptureSeconds, null, pid);
+
+    private object Start(string dir, int seconds, string? process, int? trialPid)
     {
         if (seconds is < 1 or > MaxSeconds) throw new ArgumentException($"seconds is 1..{MaxSeconds}");
         if (process is { } p && (p.Length > 260 || p.IndexOfAny(['"', '\\', '/', ':', '*', '?', '<', '>', '|']) >= 0))
@@ -39,9 +43,13 @@ internal sealed class FrameCapture : IFrameCapture
         if (!Verified()) throw new InvalidOperationException($"{exe} is not the PresentMon release this version of Clocktail runs (its SHA-256 differs); it was not started");
         lock (_gate)
         {
+            if (trialPid != null && _running is { HasExited: false })
+                throw new InvalidOperationException("another frame capture is active. It was left running");
             StopLocked();
             Directory.CreateDirectory(dir);
-            _path = Path.Combine(dir, $"{DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)}{(process is { } n ? "-" + Path.GetFileNameWithoutExtension(n) : "")}.csv");
+            string suffix = trialPid.HasValue ? $"-trial-{Guid.NewGuid():N}" :
+                process is { } n ? "-" + Path.GetFileNameWithoutExtension(n) : "";
+            _path = Path.Combine(dir, $"{DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)}{suffix}.csv");
             // PresentMon's own --output_file is not shared for reading while it writes (a live watch read nothing until the
             // capture ended, 2026-10-20), so it writes to this process, which writes the file and shares it.
             var psi = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
@@ -49,7 +57,15 @@ internal sealed class FrameCapture : IFrameCapture
                          "--stop_existing_session", "--session_name", Session, "--no_track_input" })
                 psi.ArgumentList.Add(a);
             if (process != null) { psi.ArgumentList.Add("--process_name"); psi.ArgumentList.Add(process); }
-            var file = new StreamWriter(new FileStream(_path, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete), new UTF8Encoding(false)) { AutoFlush = true };
+            if (trialPid is { } pid)
+            {
+                psi.ArgumentList.Add("--process_id");
+                psi.ArgumentList.Add(pid.ToString(CultureInfo.InvariantCulture));
+                psi.ArgumentList.Add("--qpc_time");
+                psi.ArgumentList.Add("--track_frame_type");
+            }
+            var file = new StreamWriter(new FileStream(_path, trialPid.HasValue ? FileMode.CreateNew : FileMode.Create,
+                FileAccess.Write, FileShare.ReadWrite | FileShare.Delete), new UTF8Encoding(false)) { AutoFlush = true };
             var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
             var err = new StringBuilder();
             proc.OutputDataReceived += (_, e) =>
@@ -103,6 +119,10 @@ internal sealed class FrameCapture : IFrameCapture
         if (_running is { } p)
         {
             try { if (!p.HasExited) p.Kill(); } catch (InvalidOperationException) { }
+            // Drain the redirected output (including the writer's EOF callback) before the
+            // caller opens its completed CSV. A process that did not stop retains ownership.
+            if (!p.WaitForExit(3000)) throw new InvalidOperationException("PresentMon did not stop");
+            p.WaitForExit();
             p.Dispose();
             _running = null;
         }

@@ -7,11 +7,12 @@ namespace Clocktail.Lab;
 /// <summary>The settings the uncore tuner moves, all absolute: XBAR's clock offset and its voltage demand on MSVDD, the
 /// XBAR/core clock ratio (raw U16.16; 58976 = 0.8999), the voltage boost (percent; what it does to every rail's REL limit,
 /// MSVDD's and so XBAR's ceiling with it, is the driver's and the card's).</summary>
-public sealed record UncoreSetting(int XbarMhz, int DemandMv, uint RatioRaw, int BoostPct)
+public sealed record UncoreSetting(int XbarMhz, int DemandMv, uint RatioRaw, int BoostPct, int? SysMhz = null)
 {
     public double Ratio => RatioRaw / 65536.0;
     public override string ToString() => FormattableString.Invariant(
-        $"XBAR {XbarMhz:+0;-0;0} MHz / {DemandMv:+0;-0;0} mV, ratio {Ratio:0.0000}, boost {BoostPct} %");
+        $"XBAR {XbarMhz:+0;-0;0} MHz") + (SysMhz is { } sys ? $" / SYS {sys:+0;-0;0} MHz" : "") +
+        (RatioRaw == 0 ? "" : FormattableString.Invariant($" / {DemandMv:+0;-0;0} mV, ratio {Ratio:0.0000}, boost {BoostPct} %"));
 }
 
 /// <summary>
@@ -24,14 +25,15 @@ public sealed record UncoreSpec(string StableId, string Pci, string Curve, Uncor
     int XbarMaxMhz = 500, int XbarStepMhz = 50, int DemandMaxMv = 50, int DemandStepMv = 10,
     double RatioMax = 0.95, double RatioStep = 0.025, int BoostMaxPct = 100, int BoostStepPct = 25,
     int Seconds = 20, int WarmupSeconds = 60, int GraceSeconds = 45, string BoostKey = "legacy",
-    IReadOnlyList<UncoreSetting>? Candidates = null)
+    IReadOnlyList<UncoreSetting>? Candidates = null, int? SysMaxMhz = null, int SysStepMhz = 30, bool OffsetsOnly = false)
 {
     /// <summary>What a candidate's fields cannot mean, or null: an XBAR offset the driver's signed field cannot hold, a
     /// demand past ±1000 mV (a units slip), a ratio of 0 (no ratio), a boost outside 0..100 %. Not a tuning range.</summary>
     public string? Outside(UncoreSetting s) =>
         (long)s.XbarMhz * 1000 is < int.MinValue or > int.MaxValue ? "XBAR does not fit the driver's signed field"
         : ClockVdemand.Implausible((long)s.DemandMv * 1000) is { } slip ? slip
-        : s.RatioRaw < ClockRatio.MinRaw ? "a ratio of 0 is not a ratio"
+        : (long?)s.SysMhz * 1000 is < int.MinValue or > int.MaxValue ? "SYS does not fit the driver's signed field"
+        : !OffsetsOnly && s.RatioRaw < ClockRatio.MinRaw ? "a ratio of 0 is not a ratio"
         : s.BoostPct < 0 || s.BoostPct > 100 ? "the boost outside the driver's 0..100 %"
         : null;
 }
@@ -40,7 +42,7 @@ public sealed record UncoreSpec(string StableId, string Pci, string Curve, Uncor
 /// the memory phase (the cliff pins it near 1610 MHz), whether the run can be judged at all, and the driver resets during it
 /// (the service records those itself).</summary>
 public sealed record UncoreRun(string Verdict, double? L2Gbps, double? DramGbps, double? MemSmMhz, double? TempMax, bool Shared, string? Detail,
-    int? DriverResets = null)
+    int? DriverResets = null, double? XbarMhz = null, double? SysMhz = null, int LoadedSamples = 0)
 {
     public static UncoreRun Of(LabResult r, int? resets)
     {
@@ -48,7 +50,9 @@ public sealed record UncoreRun(string Verdict, double? L2Gbps, double? DramGbps,
         var mem = r.Phases.FirstOrDefault(p => p.Kind == LabPhase.Memory);
         bool failed = r.Verdict == LabResult.Fail || resets > 0;
         string? detail = resets > 0 ? $"a driver reset during the run ({resets})" : r.Reasons.Count > 0 ? string.Join("; ", r.Reasons) : null;
-        return new(failed ? LabResult.Fail : r.Verdict, l2?.Gbps, mem?.Gbps, mem?.SmMhzP50, r.Phases.Count > 0 ? r.Phases.Max(p => p.TempMax) : null, r.Shared, detail, resets);
+        return new(failed ? LabResult.Fail : r.Verdict, l2?.Gbps, mem?.Gbps, mem?.Loaded?.CoreMhz,
+            r.Phases.Count > 0 ? r.Phases.Max(p => p.TempMax) : null, r.Shared, detail, resets,
+            l2?.Loaded?.XbarMhz, mem?.Loaded?.SysMhz, Math.Min(l2?.Loaded?.Samples ?? 0, mem?.Loaded?.Samples ?? 0));
     }
 }
 
@@ -61,7 +65,7 @@ public sealed record Comparison(string Stage, UncoreSetting A, UncoreSetting B, 
 {
     public const string Better = "better", NotBetter = "not better", Failed = "failed", Unjudged = "unjudged";
     /// <summary>The rules that turn a gain down: the cliff, the core's cost, DRAM's.</summary>
-    public const string Cliff = "cliff", CoreCost = "core", DramCost = "dram";
+    public const string Cliff = "cliff", CoreCost = "core", DramCost = "dram", NoClock = "clock did not move";
 }
 
 /// <summary>What <see cref="UncoreSearch.Judge"/> makes of four runs: the outcome and why, the changes (%), and what the
@@ -86,6 +90,7 @@ public sealed class UncoreSearch(UncoreSpec spec, Func<string, UncoreSetting, Un
     public List<Comparison> Log { get; } = [];
     public string? Ended { get; private set; }
     public string Stage { get; private set; } = "xbar";
+    private readonly HashSet<(UncoreSetting A, UncoreSetting B)> _tested = [];
 
     /// <summary>The most rounds over the axes; each after the first runs only the axes something has moved since.</summary>
     public const int Rounds = 4;
@@ -96,7 +101,10 @@ public sealed class UncoreSearch(UncoreSpec spec, Func<string, UncoreSetting, Un
         for (int round = 0; round < Rounds && Ended == null; round++)
         {
             bool ran = false;
-            foreach (var (axis, climb) in new (string, Action)[] { ("xbar", Xbar), ("ratio", Ratio), ("boost", Boost), ("window", Window) })
+            (string, Action)[] axes = spec.OffsetsOnly
+                ? [("xbar", Xbar), ("sys", Sys), ("coupled", Coupled)]
+                : [("xbar", Xbar), ("sys", Sys), ("ratio", Ratio), ("boost", Boost), ("window", Window)];
+            foreach (var (axis, climb) in axes)
             {
                 if (Ended != null) break;
                 if (after.TryGetValue(axis, out var last) && last == Best) continue;
@@ -110,6 +118,7 @@ public sealed class UncoreSearch(UncoreSpec spec, Func<string, UncoreSetting, Un
 
     private string Try(UncoreSetting candidate)
     {
+        if (candidate == Best || !_tested.Add((Best, candidate))) return Comparison.NotBetter;
         var c = compare(Stage, Best, candidate);
         Log.Add(c);
         if (c.Outcome == Comparison.Better) Best = candidate;
@@ -170,6 +179,12 @@ public sealed class UncoreSearch(UncoreSpec spec, Func<string, UncoreSetting, Un
     private void Xbar()
     {
         Stage = "xbar";
+        if (spec.OffsetsOnly)
+        {
+            Climb(s => s.XbarMhz + spec.XbarStepMhz <= spec.XbarMaxMhz
+                ? s with { XbarMhz = s.XbarMhz + spec.XbarStepMhz } : null);
+            return;
+        }
         int misses = 0;
         for (int x = Best.XbarMhz + spec.XbarStepMhz; x <= spec.XbarMaxMhz && Ended == null; x += spec.XbarStepMhz)
         {
@@ -184,6 +199,22 @@ public sealed class UncoreSearch(UncoreSpec spec, Func<string, UncoreSetting, Un
             if (o == Comparison.Better) misses = 0;
             else if (o == Comparison.Failed || ++misses >= 2) break;
         }
+    }
+
+    private void Sys()
+    {
+        Stage = "sys";
+        Climb(s => s.SysMhz is { } sys && sys + spec.SysStepMhz <= spec.SysMaxMhz
+            ? s with { SysMhz = sys + spec.SysStepMhz } : null);
+    }
+
+    // A bandwidth bottleneck shared by two clocks may move only when both do.
+    private void Coupled()
+    {
+        Stage = "coupled";
+        if (Best.SysMhz is { } sys && sys + spec.SysStepMhz <= spec.SysMaxMhz &&
+            Best.XbarMhz + spec.XbarStepMhz <= spec.XbarMaxMhz)
+            Try(Best with { SysMhz = sys + spec.SysStepMhz, XbarMhz = Best.XbarMhz + spec.XbarStepMhz });
     }
 
     private void Ratio()
@@ -203,6 +234,7 @@ public sealed class UncoreSearch(UncoreSpec spec, Func<string, UncoreSetting, Un
         foreach (var c in candidates)
         {
             if (Ended != null) break;
+            if (c == spec.Start || !_tested.Add((spec.Start, c))) continue;
             if (spec.Outside(c) is { } why)
             {
                 Log.Add(new Comparison(Stage, spec.Start, c, Comparison.Failed, $"not tried: {why}", null, null, null, []));
@@ -251,15 +283,16 @@ public sealed class UncoreSearch(UncoreSpec spec, Func<string, UncoreSetting, Un
     /// rules keep 95.
     /// </para>
     /// </summary>
-    public static Judgement Judge(UncoreRun a1, UncoreRun b1, UncoreRun b2, UncoreRun a2)
+    public static Judgement Judge(UncoreRun a1, UncoreRun b1, UncoreRun b2, UncoreRun a2,
+        UncoreSetting? a = null, UncoreSetting? b = null)
     {
         // A bad bit or a driver reset fails the candidate; a run that could not be made (too hot, the runner) says nothing.
-        foreach (var b in new[] { b1, b2 })
-            if (b.Verdict == LabResult.Fail) return new(Comparison.Failed, b.Detail ?? "the candidate's run failed");
-        foreach (var b in new[] { b1, b2 })
-            if (b.Verdict != LabResult.Pass) return new(Comparison.Unjudged, "the candidate's run could not be judged: " + (b.Detail ?? b.Verdict));
-        foreach (var a in new[] { a1, a2 })
-            if (a.Verdict != LabResult.Pass) return new(Comparison.Unjudged, "the incumbent's own run did not pass: " + (a.Detail ?? a.Verdict));
+        foreach (var run in new[] { b1, b2 })
+            if (run.Verdict == LabResult.Fail) return new(Comparison.Failed, run.Detail ?? "the candidate's run failed");
+        foreach (var run in new[] { b1, b2 })
+            if (run.Verdict != LabResult.Pass) return new(Comparison.Unjudged, "the candidate's run could not be judged: " + (run.Detail ?? run.Verdict));
+        foreach (var run in new[] { a1, a2 })
+            if (run.Verdict != LabResult.Pass) return new(Comparison.Unjudged, "the incumbent's own run did not pass: " + (run.Detail ?? run.Verdict));
         if (new[] { a1, b1, b2, a2 }.Any(r => r.Shared)) return new(Comparison.Unjudged, $"other work kept sharing the GPU for {LabJob.SharedWaitMinutes} minutes: speeds are not the card's alone; close it (a screen saver too) and run again");
         if (new[] { a1, b1, b2, a2 }.Any(r => !PairedMetric.Valid(r.L2Gbps) || !PairedMetric.Valid(r.DramGbps) || !PairedMetric.Valid(r.MemSmMhz)))
             return new(Comparison.Unjudged, "a reading is missing");
@@ -267,10 +300,12 @@ public sealed class UncoreSearch(UncoreSpec spec, Func<string, UncoreSetting, Un
         double r1 = paired.FirstRatio, r2 = paired.SecondRatio;
         double ra = a2.L2Gbps!.Value / a1.L2Gbps!.Value, rb = b2.L2Gbps!.Value / b1.L2Gbps!.Value;
         double l2 = paired.ChangePct;
-        double dram = PairedMetric.Of(a1.DramGbps, b1.DramGbps, b2.DramGbps, a2.DramGbps)!.ChangePct;
+        var memory = PairedMetric.Of(a1.DramGbps, b1.DramGbps, b2.DramGbps, a2.DramGbps)!;
+        double dram = memory.ChangePct;
         double core = PairedMetric.Of(a1.MemSmMhz, b1.MemSmMhz, b2.MemSmMhz, a2.MemSmMhz)!.ChangePct;
         // The gain itself, before the rules that weigh what it costs: both pairs up, and enough on the geometric mean.
-        bool gain = paired.Increased(Eps);
+        bool sysChanged = a?.SysMhz != b?.SysMhz;
+        bool gain = paired.Increased(Eps) || sysChanged && memory.Increased(Eps) && l2 >= -Eps * 100;
         Judgement Is(string outcome, string why, string? veto = null, bool disturbed = false) =>
             new(outcome, why, Math.Round(l2, 2), Math.Round(dram, 2), Math.Round(core, 2), gain && !disturbed, veto, disturbed);
         // The cliff first: the core pinned near 1610 MHz is no reading off, and the XBAR climb answers it with more demand.
@@ -283,12 +318,29 @@ public sealed class UncoreSearch(UncoreSpec spec, Func<string, UncoreSetting, Un
         if (aOff || bOff)
             return Is(Comparison.Unjudged, Inv($"runs of one setting read {Math.Max(Math.Abs(ra - 1), Math.Abs(rb - 1)) * 100:0.0} % apart (A {a1.L2Gbps:0} then {a2.L2Gbps:0} GB/s, B {b1.L2Gbps:0} then {b2.L2Gbps:0}): over {Disturbed * 100:0} %, something moved during the comparison (other work, or the card still settling)"),
                 disturbed: true) with { Erratic = bOff && !aOff };
+        if (a != null && b != null)
+        {
+            foreach (var (domain, needed, raised, metric) in new[]
+            {
+                ("XBAR", !sysChanged || a.XbarMhz != b.XbarMhz, b.XbarMhz >= a.XbarMhz,
+                    PairedMetric.Of(a1.XbarMhz, b1.XbarMhz, b2.XbarMhz, a2.XbarMhz)),
+                ("SYS", sysChanged, b.SysMhz >= a.SysMhz, PairedMetric.Of(a1.SysMhz, b1.SysMhz, b2.SysMhz, a2.SysMhz)),
+            })
+            {
+                if (!needed) continue;
+                if (metric == null) return new(Comparison.Unjudged, $"missing loaded {domain} clock");
+                if (metric.Disturbed(Disturbed) || sysChanged && memory.Disturbed(Disturbed))
+                    return Is(Comparison.Unjudged, $"loaded {domain} clock or bandwidth was disturbed", disturbed: true);
+                if (!(raised ? metric.Increased(0.001) : metric.Decreased(0.001)))
+                    return Is(Comparison.NotBetter, $"loaded {domain} did not move in both pairs", Comparison.NoClock) with { Gain = false };
+            }
+        }
         if (core < -CoreLoss * 100)
             return Is(Comparison.NotBetter, Inv($"the memory phase's core clock fell {core:0.00} %: a slower core costs compute-bound work more than the uncore gains"), Comparison.CoreCost);
         if (dram < -DramFall * 100)
             return Is(Comparison.NotBetter, Inv($"DRAM bandwidth fell {dram:0.00} %"), Comparison.DramCost);
         if (gain)
-            return Is(Comparison.Better, Inv($"L2 bandwidth {l2:+0.00} % in both pairs"));
+            return Is(Comparison.Better, Inv($"L2 {l2:+0.00;-0.00;0} %, DRAM {dram:+0.00;-0.00;0} % across both pairs"));
         return Is(Comparison.NotBetter, Inv($"no clear gain: L2 {(r1 - 1) * 100:+0.00;-0.00} / {(r2 - 1) * 100:+0.00;-0.00} % in the two pairs"));
     }
 
@@ -325,13 +377,14 @@ public class UncoreTune(UncoreSpec spec, string jobDir, string labExe, Action<st
     : LabJob(spec.StableId, spec.Pci, spec.GraceSeconds, jobDir, labExe)
 {
     private readonly DateTime _started = DateTime.UtcNow;
-    private readonly List<Comparison> _log = [];
-    private bool _wrote;
+    protected readonly List<Comparison> Comparisons = [];
+    protected bool Wrote;
+    protected override bool CaptureClocks => true;
     private UncoreSetting _best = spec.Start;
     private string _stage = "warm-up";
     private ulong? _bufferMib;
 
-    public int Run()
+    public virtual int Run()
     {
         using var heartbeat = Heartbeat();
         using var card = ClaimCard();
@@ -359,7 +412,7 @@ public class UncoreTune(UncoreSpec spec, string jobDir, string labExe, Action<st
             if (!UncoreSearch.Holds(confirm))
                 return Finish(SweepStatus.Done, $"the search's best, {found}, did not hold up when measured again against the daily settings ({confirm.Outcome}: {confirm.Why}): nothing to name");
             // Both costs, not only the rule that spoke first: a core cost would hide a DRAM fall in the same comparison.
-            return Finish(SweepStatus.Done, Inv($"best {found}: L2 {confirm.L2GainPct:+0.00} % over the daily settings, measured again against them")
+            return Finish(SweepStatus.Done, Inv($"best {found}: L2 {confirm.L2GainPct:+0.00;-0.00;0} %, DRAM {confirm.DramChangePct:+0.00;-0.00;0} % against daily on confirmation")
                 + (confirm.Outcome == Comparison.Better ? "" : Inv($"; but against them the memory phase's core moved {confirm.CoreChangePct:+0.00;-0.00} % and DRAM bandwidth {confirm.DramChangePct:+0.00;-0.00} %, more than one step may cost: a game or benchmark A B B A decides")));
         }
         catch (Exception e) when (e is not OutOfMemoryException)
@@ -372,7 +425,7 @@ public class UncoreTune(UncoreSpec spec, string jobDir, string labExe, Action<st
     /// between a setting and its runs. A candidate whose run failed (a bad bit, a driver reset) is its trial's crash (after a
     /// reset, the service's); one whose run could not be made (too hot, the runner), or whose trial changed under it, is
     /// unjudged and blamed on nothing.</summary>
-    private Comparison Compare(string stage, UncoreSetting a, UncoreSetting b)
+    protected Comparison Compare(string stage, UncoreSetting a, UncoreSetting b)
     {
         _stage = stage;
         Save(SweepStatus.Running, null, $"{stage}: {b} against {a}");
@@ -383,14 +436,21 @@ public class UncoreTune(UncoreSpec spec, string jobDir, string labExe, Action<st
             var started = DateTime.UtcNow;
             var r = MeasureAlone(spec.Seconds, "l2,memory", _bufferMib, log);
             int? resets = CountResets(started);
+            if (resets == 0) VerifyMeasurement(s, r);
             var run = UncoreRun.Of(r, resets);
+            if (run.Verdict == LabResult.Pass)
+            {
+                _bufferMib ??= r.BufferMib;
+                if (r.BufferMib != _bufferMib || r.BufferMib == 0 || resets == null)
+                    run = run with { Verdict = LabResult.Inconclusive, Detail = "the buffer changed or reset telemetry was unavailable" };
+            }
             runs.Add(run);
             return run;
         }
         Comparison Done(string outcome, string why, double? l2 = null, double? dram = null, double? core = null, bool gain = false, string? veto = null)
         {
             var c = new Comparison(stage, a, b, outcome, why, l2, dram, core, runs, gain, veto);
-            _log.Add(c);
+            Comparisons.Add(c);
             string line = Inv($"{stage}: {b} vs {a}: {outcome} ({why})");
             log?.Invoke(line);
             Broker("note", $"tune_uncore: {line}");
@@ -418,7 +478,7 @@ public class UncoreTune(UncoreSpec spec, string jobDir, string labExe, Action<st
             if (StopAsked) return Done(Comparison.Unjudged, "stopped (lab_stop)");
             if (Moved() is { } m1) return m1;
             if (a1.Verdict != LabResult.Pass) return Done(Comparison.Unjudged, "the incumbent's own run did not pass: " + (a1.Detail ?? a1.Verdict));
-            if (Write(b) is { } wb) return Done(Comparison.Failed, $"the service refused the candidate: {wb}");
+            if (Write(b) is { } wb) return Done(Comparison.Unjudged, $"the service did not verify the candidate: {wb}");
             stamp = TrialAt(out bool answered, out trialId);
             if (!answered || string.IsNullOrWhiteSpace(trialId))
                 return Done(Comparison.Unjudged, "the service could not identify the candidate to measure: update the service and rerun");
@@ -451,7 +511,7 @@ public class UncoreTune(UncoreSpec spec, string jobDir, string labExe, Action<st
             if (a2.DriverResets > 0) return Reset(a2, candidate: false);
             if (StopAsked) return Done(Comparison.Unjudged, "stopped (lab_stop)");
             if (Moved() is { } m4) return m4;
-            var j = UncoreSearch.Judge(a1, b1, b2, a2);
+            var j = UncoreSearch.Judge(a1, b1, b2, a2, a, b);
             if (j.Disturbed && disturbed == null)
             {
                 disturbed = j.Why;
@@ -471,7 +531,8 @@ public class UncoreTune(UncoreSpec spec, string jobDir, string labExe, Action<st
 
         // The trial on the card must still be the one written before the run: a write that got past the lease (or a reset
         // that put the daily profile back) means the run measured something else. A crash on record is the same trial (SameTrial).
-        Comparison? Moved() => SameTrial(TrialAt(), stamp) ? null : Done(Comparison.Unjudged, "the trial on the card changed during the measurement: the run is not the setting's");
+        Comparison? Moved() => TrialAt(out bool answered, out var id) == stamp && answered && !string.IsNullOrEmpty(id) && id == trialId
+            ? null : Done(Comparison.Unjudged, "the trial on the card changed during the measurement: the run is not the setting's");
 
         // A bad bit with the GPU alive: recorded here, against the candidate.
         Comparison Crash(UncoreRun r)
@@ -479,7 +540,7 @@ public class UncoreTune(UncoreSpec spec, string jobDir, string labExe, Action<st
             var recording = RecordFailure(trialId, $"tune_uncore {b}: {r.Detail}");
             if (recording.State != RecordingResult.Confirmed)
                 return Done(Comparison.Unjudged, $"{r.Detail ?? "the candidate's run failed"}; {FailureRecordingProblem}");
-            Thread.Sleep(5000);
+            AfterUncoreFault();
             return Done(Comparison.Failed, r.Detail ?? "the candidate's run failed");
         }
 
@@ -493,20 +554,27 @@ public class UncoreTune(UncoreSpec spec, string jobDir, string labExe, Action<st
             lease?.Dispose();
             if (!RecordResetRecovery(stamp, trialId))
                 return Done(Comparison.Unjudged, $"{r.Detail ?? "a driver reset during the run"}; {FailureRecordingProblem}; no recommendation");
+            AfterUncoreFault();
             return candidate ? Done(Comparison.Failed, r.Detail ?? "the candidate's run ended in a driver reset")
                 : Done(Comparison.Unjudged, "a driver reset during the incumbent's run: " + (r.Detail ?? "it failed"));
         }
     }
 
-    /// <summary>The setting on the card as a trial (all four cells, absolute); the service's refusal, or null when it landed.</summary>
-    private string? Write(UncoreSetting s)
+    protected virtual void VerifyMeasurement(UncoreSetting s, LabResult run) { }
+
+    protected virtual void AfterUncoreFault() => Settle();
+
+    /// <summary>Write the candidate as a trial and report any refusal.</summary>
+    protected virtual string? Write(UncoreSetting s)
     {
+        if (StopAsked) return "stopped (lab_stop)";
         // The boost goes on with every setting (back to the start's under it), so a setting never inherits the last trial's.
         var writes = new List<object>
         {
             new { kind = "clockratio", key = "msvdd", value = s.RatioRaw.ToString(System.Globalization.CultureInfo.InvariantCulture) },
             new { kind = "boost", key = spec.BoostKey, value = s.BoostPct.ToString(System.Globalization.CultureInfo.InvariantCulture) },
         };
+        if (s.SysMhz is { } sys) writes.Add(SysWrite(sys));
         var args = new Dictionary<string, object?>
         {
             ["curve"] = spec.Curve, ["change"] = $"uncore: {s} (tune_uncore)", ["keep_curve"] = true,
@@ -517,18 +585,24 @@ public class UncoreTune(UncoreSpec spec, string jobDir, string labExe, Action<st
         // May be written from the moment it is sent (an answer lost on the way, a half-landed trial whose put-back did not
         // finish): the end puts the daily profile back over it, however the job ends. Until 0.3.7 only an answer of success
         // counted.
-        _wrote = true;
+        Wrote = true;
         var r = Broker("try", JsonSerializer.Serialize(args));
         if (r is not { Ok: true }) return r?.Error ?? "no answer from the service (it may have landed)";
         Settle();
         return null;
     }
 
+    protected static object SysWrite(int mhz) => new
+    {
+        kind = ClockDomainOffsets.Kind, key = ClockDomainOffsets.Key(ClockDomainId.Sys),
+        value = checked(mhz * 1000).ToString(System.Globalization.CultureInfo.InvariantCulture),
+    };
+
     private int Finish(string state, string why)
     {
         // The daily profile goes back on whatever happened (after a driver reset the service has done it already), and the
         // status says so when it did not.
-        string? recovery = _wrote ? DailyBack("tune_uncore finished") : null;
+        string? recovery = Wrote ? DailyBack("tune_uncore finished") : null;
         if (recovery != null)
         {
             why += "; " + recovery;
@@ -536,7 +610,9 @@ public class UncoreTune(UncoreSpec spec, string jobDir, string labExe, Action<st
             _best = spec.Start;
         }
         string? next = state == SweepStatus.Done && _best != spec.Start
-            ? Inv($"best {_best}: tell the person; to try it, adjust_xbar to {_best.XbarMhz:+0;-0;0} MHz and {_best.DemandMv:+0;-0;0} mV, set_clock_ratio {_best.Ratio:0.000}, set_voltage_boost {_best.BoostPct} % (each in its own steps), then lab_test, stress_test and their games; keep_as_daily (ask)")
+            ? Inv($"Test {_best} with adjust_xbar, set_clock_ratio and set_voltage_boost")
+                + (_best.SysMhz is { } sys ? Inv($" and adjust_clock_domain for SYS at {sys:+0;-0;0} MHz") : "")
+                + ". Verify with lab_test and the user's games. Ask separately before keep_as_daily."
             : recovery != null ? "Recovery is incomplete: inspect the broker's answer and use back_to_daily before further tuning."
             : FailureRecordingProblem != null ? "No recommendation: verify the measured trial's failure record in the broker log (failure_recording retains its trial_id) and recovery before further tuning."
             : null;
@@ -545,6 +621,6 @@ public class UncoreTune(UncoreSpec spec, string jobDir, string labExe, Action<st
         return state == SweepStatus.Failed ? 1 : 0;
     }
 
-    private void Save(string state, string? why, string? doing, string? next = null) =>
-        SaveStatus(new UncoreStatus(Path.GetFileName(JobDir), state, _started, DateTime.UtcNow, doing ?? _stage, spec.Start, _best, _bufferMib, _log, why, next, FailureRecording));
+    protected virtual void Save(string state, string? why, string? doing, string? next = null) =>
+        SaveStatus(new UncoreStatus(Path.GetFileName(JobDir), state, _started, DateTime.UtcNow, doing ?? _stage, spec.Start, _best, _bufferMib, Comparisons, why, next, FailureRecording));
 }

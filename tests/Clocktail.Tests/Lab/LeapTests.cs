@@ -48,15 +48,49 @@ public class LeapTests
         public void Dispose() { }
     }
 
-    private static (string Verdict, List<string> Reasons, PhaseResult Leap) Run(FakeLeap e, Func<double, uint> mhz, double seconds = 30)
+    private static (string Verdict, List<string> Reasons, PhaseResult Leap) Run(FakeLeap e, Func<double, uint> mhz,
+        double seconds = 30, string phase = "leap")
     {
         double now = 0;
         long seen = 0;
         double Clock() { if (e.Launches != seen) { now += (e.Launches - seen) * 0.12; seen = e.Launches; } return now; }
-        var cfg = new LabConfig(LabConfig.Parse("leap", seconds), SampleMs: 1);
+        var cfg = new LabConfig(LabConfig.Parse(phase, seconds), SampleMs: 1);
         var phases = new LabRunner(cfg, e, new ClockSampler(e, mhz), Clock, ms => now += ms / 1000.0, sampleWait: _ => Thread.Yield()).Run(CancellationToken.None);
         var (v, r) = LabRunner.Judge(phases, 1);
         return (v, r, phases[0]);
+    }
+
+    [Fact]
+    public void Only_a_clock_repeated_on_distinct_adjacent_polls_counts()
+    {
+        static LabSample S(double t, uint mhz) => new(t, 0, 500, 70, mhz, null, 100);
+        Assert.Equal(2887, VfSweep.Repeated([S(0, 2887), S(0.1, 3120), S(0.2, 2887)]));
+        Assert.Null(VfSweep.Repeated([S(0, 3120), S(0, 3120), S(1, 3120)]));
+        Assert.Equal(3000, VfSweep.Repeated([S(0, 2887), S(0.1, 3000), S(0.2, 3015)]));
+    }
+
+    [Fact]
+    public void The_adaptive_sweep_exercises_both_extremes_twice_and_checks_each_launch()
+    {
+        var (v, _, p) = Run(new FakeLeap(), b => b > 0.7 ? 2850u : 3000u, 24, "sweep");
+        Assert.Equal(LabResult.Pass, v);
+        Assert.Equal(8, p.Levels!.Count);
+        Assert.Equal(6, p.Levels.Select(x => x.Breadth).Distinct().Count());
+        Assert.Equal(p.Levels.Take(2).Select(x => x.Breadth), p.Levels.TakeLast(2).Select(x => x.Breadth));
+        Assert.All(p.Levels, l => Assert.True(l.Valid));
+        Assert.Equal(LabResult.Inconclusive, Run(new FakeLeap(), _ => 2950, 12, "sweep").Verdict);
+        Assert.Equal(LabResult.Fail, Run(new FakeLeap { BadAt = 15 }, _ => 2950, 24, "sweep").Verdict);
+        Assert.Equal(LabResult.Fail, Run(new FakeLeap { DeadAt = 31 }, _ => 2950, 24, "sweep").Verdict);
+    }
+
+    [Fact]
+    public void A_clock_gap_selects_the_next_level_and_a_nominal_load_without_a_power_step_is_inconclusive()
+    {
+        static SweepLevel Level(double share, double mhz, double w) => new(share, 6, 50, 1, mhz, mhz, mhz, mhz, w, true);
+        var pair = new[] { Level(1, 2872, 600), Level(.2, 3000, 262) };
+        Assert.Equal(.8, VfSweep.Next([.. pair, Level(.6, 2962, 492)]));
+        Assert.Equal(.4, VfSweep.Next([.. pair, Level(.6, 2872, 600)]));
+        Assert.False(VfSweep.Judge(Enumerable.Repeat(Level(.8, 3000, 600), 8).ToArray()).Held);
     }
 
     [Fact]

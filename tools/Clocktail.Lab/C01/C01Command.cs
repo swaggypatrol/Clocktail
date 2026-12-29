@@ -11,6 +11,14 @@ internal static class C01Command
 {
     internal static Dictionary<string, string> AriaParameters() => new() { ["acc"] = "16", ["hash_interval"] = "8" };
 
+    internal static bool FullOracle(RunResult? r) => r is
+    {
+        Outcome: Outcome.Pass, Batches: > 0,
+        Execution: { Executed: true, WorkUnits: > 0, LaunchCount: > 0, GpuEventElapsedNs: > 0 },
+        Validation: { CheckScope: CheckScope.Full, FullyCheckedFraction: 1, CheckedElements: > 0,
+            MismatchCount: 0, NonFiniteCount: 0, StaleOrMissingCount: 0 }
+    } && r.Execution.CompletedEpochs == r.Batches;
+
     public static int Run(double seconds, double intensity, string seedText, double maxTemp, string? pci, string? output)
     {
         if (seconds is < 10 or > 600 || !double.IsFinite(seconds) || seconds != Math.Truncate(seconds))
@@ -88,7 +96,7 @@ internal static class C01Command
                     verdict = result.Outcome switch
                     {
                         Outcome.ComputeMismatch or Outcome.DeviceLost => "fail",
-                        Outcome.Pass when result.Execution.MaxLaunchNs is > 0 and <= launchBudgetMs * 1_000_000L
+                        Outcome.Pass when FullOracle(result) && result.Execution.MaxLaunchNs is > 0 and <= launchBudgetMs * 1_000_000L
                             && interrupted == null => "pass",
                         _ => "inconclusive",
                     };
@@ -109,19 +117,36 @@ internal static class C01Command
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { verdict = "inconclusive"; }
 
         safety.Dispose();
+        if (safety.PeakC is { } observedPeak) peak = Math.Max(peak ?? observedPeak, observedPeak);
         interrupted = safety.Interrupted ?? interrupted;
         if (interrupted != null && verdict != "fail") { verdict = "inconclusive"; reason ??= safety.Reason; }
 
         var report = new
         {
-            verdict, interrupted, reasons = verdict == "pass" || reason == null ? [] : new[] { reason },
+            verdict, interrupted, pci = gpu.Info.PciBusId, reasons = verdict == "pass" || reason == null ? [] : new[] { reason },
             busy_before_pct = before.UtilPct, others_vram_mib = vram?.Used >> 20,
-            phases = new[] { new { kind = "c01", started_utc = measurementStarted, finished_utc = measurementFinished, temp_max = peak, intensity, seed = $"0x{seed:x16}",
-                clock_reason_samples = reasonSamples, sw_power_cap_samples = powerCapSamples, prepare, result } },
+            phases = new[] { ReportPhase(verdict, measurementStarted, measurementFinished, peak, intensity,
+                seed, reasonSamples, powerCapSamples, prepare, result, safety.MinMarginC) },
         };
         string json = JsonSerializer.Serialize(report, BwtJson.Indented);
         if (output == null) Console.WriteLine(json);
         else File.WriteAllText(output, json);
         return verdict switch { "pass" => 0, "fail" => 4, _ => 5 };
+    }
+
+    internal static object ReportPhase(string verdict, DateTime? from, DateTime? to, uint? peak, double intensity,
+        ulong seed, int reasonSamples, int powerCapSamples, PrepareResult? prepare, RunResult? result, int? minMarginC = null)
+    {
+        double elapsed = (to - from)?.TotalSeconds ?? 0;
+        double? duty = elapsed > 0 ? result?.Execution.GpuEventElapsedNs / 1e9 / elapsed : null;
+        bool verified = FullOracle(result);
+        return new
+        {
+            kind = "c01", started_utc = from, finished_utc = to, temp_max = peak, min_margin_c = minMarginC, intensity, seed = $"0x{seed:x16}",
+            completed = verdict == "pass", launches = result?.Execution.LaunchCount ?? 0, oracle_verified = verified,
+            seconds = elapsed, gpu_time_fraction = duty,
+            vf_windows = verdict == "pass" && verified && duty >= 0.5 ? new[] { new { from, to } } : null,
+            clock_reason_samples = reasonSamples, sw_power_cap_samples = powerCapSamples, prepare, result,
+        };
     }
 }

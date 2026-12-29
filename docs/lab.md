@@ -1,10 +1,11 @@
 # Lab tests and automatic tuning
 
-Use four main workflows. Workload profiles select tests and time budgets; they supply no GPU tuning settings.
+Workload profiles select tests and time budgets. Tuning is a separate operation.
 
 | Goal | Entry | What it establishes |
 |---|---|---|
-| Validate a V/F change | `lab_test`, profile `core` | Correctness under full load, a held high point and heavy/light transitions |
+| Check transient response | `lab_test`, profile `core` | Full load, fitted load and repeated heavy/light jumps of at least 90 MHz |
+| Measure working-band coverage | `lab_test`, profile `vf` | Sustained voltage/clock pairs and gaps in live driver matches |
 | Check a core V/F boundary | `c01_test` | Sustained FP32 FMA with intermediate hashes and an exact CPU comparison |
 | Find a useful memory offset | `tune_memory` | A screened range and a paired, confirmed performance recommendation |
 | Compare XBAR/ratio/boost changes | `tune_uncore` | L2 gains with DRAM/core cost checks, using A B B A and final confirmation |
@@ -24,11 +25,12 @@ The Windows lab executable also exposes `clocktail-lab c01 --seconds 180 --inten
 
 `lab_test(profile: "symphony")` runs Aria and core sequentially in separate GPU worker processes under one measurement lock. A failed or incomplete movement stops the score; Leap retains its repeated heavy/light transitions within the core worker. Preparation and process cleanup add time beyond the planned workload budget. Whole-run clock and voltage medians include preparation and multiple movements.
 
-Pass a point index from `curve_around` as `targetPoint` to `lab_test`. The server reads its NVVDD and effective frequency before launching the worker. Each entry in `phase_observations` counts polls with both readings (`paired_samples`), lists the three most frequent observed pairs (`most_sampled_vf`), and counts target matches (`target_samples`). A match requires the same NVVDD in µV and a graphics clock less than 1 MHz from the reference, accounting for the clock sensor's integer MHz resolution. A zero count means the paired polls missed the target. A null count means there was no target or no paired telemetry. The tuning log keeps the starting point and matching/paired poll counts for each measured phase. Counts include CPU checks and pauses within the phase. The workload verdict applies to the run as a whole. Continuous residency and transistor-level characterization require additional instrumentation.
+Pass a point index from `curve_around` as `targetPoint` to `lab_test`. The server reads its NVVDD and effective frequency before launching the worker. Each entry in `phase_observations` counts polls with both readings (`paired_samples`), lists the three most frequent observed pairs (`most_sampled_vf`), and counts target matches (`target_samples`). A match requires the same NVVDD in µV and a graphics clock less than 1 MHz from the reference, accounting for the clock sensor's integer MHz resolution. A zero count means the paired polls missed the target. A null count means there was no target or no paired telemetry. The tuning log keeps the starting point and matching/paired poll counts for each measured phase. Counts include CPU checks and pauses within the phase. Check `workload_passed` and `target_vf_qualified` separately. A missed target makes the overall result inconclusive. The default `targetClock` of `starting` requires the initial clock and live driver readback to agree with the measured pair. `loaded` follows the effective clock during the run. Both modes require a constant measured pair for two consecutive seconds inside one steady window. No setting is written to force that point.
 
 | Profile | Phase budgets | Total |
 |---|---|---|
 | `core` | burn 30 s, solo 60 s, leap 60 s | 150 s |
+| `vf` | burn 30 s, solo 45 s, sweep 60 s, pulse 15 s | 150 s |
 | `aria` | C01 FP32 FMA with exact CPU verification | 180 s |
 | `symphony` | Aria 180 s, burn 30 s, solo 60 s, leap 60 s | 330 s |
 | `memory` | memory 60 s, latency 30 s | 90 s |
@@ -54,7 +56,9 @@ lists still work; schedules also travel through `--phases` without losing indivi
   family, rather than three mandatory tests for every candidate.
 - Solo exercises integer/INT8 and FP32 paths while fitting the load below the power wall. Its effective-clock and
   occupancy checks decide whether the point actually held. Leap uses that workload through repeated heavy/light jumps
-  and checks whether the jumps happened.
+  and checks whether the jumps happened. Leap needs three usable cycles and at least half of all cycles to reach the jump on two consecutive polls.
+- Sweep reuses the same rotating kernel. It opens and closes with a full-to-light transition and fills the largest measured frequency gaps in between. The `vf` profile requires sustained pairs in burn, solo and sweep, at least two distinct editable voltages and a live match above a sustained burn voltage in solo or sweep. Pulse tests bursts separately.
+- `phase_observations[].loaded_vf` separates raw pair duration from verified duration. A read over 125 ms or a gap over 375 ms breaks the interval. `vf_coverage` keeps intermediate voltages separate from editable points. The last 30 MCP lab reports per card include the underlying polls under `lab/vf-evidence`. See the [V/F validation guide](vf-validation.zh-CN.md).
 - Memory tests a large buffer in five access orders. Latency uses dependent pointer chasing. L2 repeatedly accesses a
   small cache-oriented region for XBAR comparisons. These measure different bottlenecks and keep separate results.
 - Graphics work exercises paths the CUDA kernels do not. The project's recorded game failures include curves that

@@ -715,13 +715,8 @@ public sealed partial class SettingsTools(Card card)
         return (e.OffsetKhz, slot == 0 ? e.VdemandNvvddUv : e.VdemandMsvddUv);
     }
 
-    private static ClockControlEntry ReadControl(NvClient hw, GpuSession gpu, ClockTopologyEntry topo)
-    {
-        var b = ClockDomainOffsets.Spec(topo.Index).ReadBuffer();
-        var r = hw.Call(gpu, Slot.ClockClkDomainsGetControl, b);
-        if (!r.IsOk) throw new InvalidOperationException($"clock-domain control read failed: {r}");
-        return ClockDomainsParser.ParseControl(b, topo.Index);
-    }
+    private static ClockControlEntry ReadControl(NvClient hw, GpuSession gpu, ClockTopologyEntry topo) =>
+        ClockDomainOffsets.ReadControl(hw, gpu, topo);
 
     private static object Offsets(RailOffsets o) => new { rel = o.RelUv / 1000.0, alt = o.AltUv / 1000.0, ov = o.OvUv / 1000.0, vmin = o.VminUv / 1000.0 };
 

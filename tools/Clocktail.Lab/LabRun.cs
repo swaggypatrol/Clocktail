@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Clocktail.Domain.Lab;
 
 namespace Clocktail.Lab;
 
@@ -13,10 +14,10 @@ namespace Clocktail.Lab;
 /// the soloist on the whole chip, then on a quarter of it, over and over, so the clock leaps from the middle of the curve to its
 /// top as it does when a game's heavy scene turns light (<see cref="LeapRules"/>; 2026-10-27, after six game hangs there).
 /// </summary>
-public enum LabPhase { Burn, Light, Pulse, Memory, Latency, L2, Solo, Leap }
+public enum LabPhase { Burn, Light, Pulse, Memory, Latency, L2, Solo, Leap, Sweep, C01 }
 
 /// <summary>What a run does. MaxTempC: the person's limit, when they gave one (none by default: infinity); the run stops when
-/// the GPU reaches it (two readings in a row), as stress_test does;
+/// the GPU reaches it on a single reading;
 /// TelemetryLostSeconds: it stops when NVML gives no temperature for that long, since a card nobody can watch is not
 /// loaded. Either stop leaves the run inconclusive, not a pass and not a crash, with the reason in
 /// <see cref="LabRunner.Interrupted"/>; every entry point (lab_test, the jobs' measurements) runs through it.</summary>
@@ -34,9 +35,17 @@ public sealed class PhaseResult
     public LabPhase Kind { get; init; }
     public DateTime? StartedUtc { get; set; }
     public DateTime? FinishedUtc { get; set; }
+    // Bounded steady portions only. Excludes warm-up, CPU reference builds, discarded Solo fits,
+    // the first part of each load step and any time between two levels.
+    public List<VfWindow>? VfWindows { get; set; }
+    public List<SweepLevel>? Levels { get; set; }
+    public bool? OracleVerified { get; set; }
+    public double? GpuTimeFraction { get; set; }
+    public int? MinMarginC { get; set; }
     public double PlannedSeconds { get; init; }
     public double Seconds { get; set; }
     public long Launches { get; set; }
+    public long ComparedLaunches { get; set; }
     public long ComputeMismatches { get; set; }
     public long MemoryErrors { get; set; }
     public long ChainErrors { get; set; }
@@ -50,6 +59,7 @@ public sealed class PhaseResult
     public double? LatencyNs { get; set; }
     public int? Threads { get; set; }
     public double? SmMhzP50 { get; set; }
+    public LoadClocks? Loaded { get; set; }
     public double? MemMhzP50 { get; set; }
     public double? WattsP50 { get; set; }
     public double? WattsMax { get; set; }
@@ -83,6 +93,8 @@ public sealed class PhaseResult
     public int? Leapt { get; set; }
     public double? HeavyMhz { get; set; }
     public double? PeakMhz { get; set; }
+    public double? RepeatedMhz { get; set; }
+    public int? ValidCycles { get; set; }
 }
 
 /// <summary>Blocks of one SM that computed one pipe's lane wrong, over the phase.</summary>
@@ -115,7 +127,7 @@ public sealed record LabResult(string Device, string Pci, ulong BufferMib, int S
 /// Drives the phases on the engine and samples NVML on a side thread (StabilityLab's runner, the lab's phases only). A bad
 /// bit anywhere, a wrong chain end or a dead context fails the run; a run that never got to load is inconclusive.
 /// </summary>
-public sealed class LabRunner(LabConfig cfg, ILoadEngine engine, ISampler sampler, Func<double>? clock = null, Action<int>? sleep = null,
+public sealed partial class LabRunner(LabConfig cfg, ILoadEngine engine, ISampler sampler, Func<double>? clock = null, Action<int>? sleep = null,
     Action<string>? log = null, Action<int>? sampleWait = null)
 {
     private readonly Action<int> _sampleWait = sampleWait ?? Thread.Sleep;
@@ -149,18 +161,18 @@ public sealed class LabRunner(LabConfig cfg, ILoadEngine engine, ISampler sample
         double t0 = _now();
         var thread = new Thread(() =>
         {
-            int hot = 0;
             double lastTemp = _now();
             while (!stop.IsCancellationRequested)
             {
                 var s = sampler.Read(_now() - t0, _phase);
                 lock (_lock) _samples.Add(s);
-                // The run's own guard, whoever started it: hot twice in a row, or no temperature for too long, ends it.
+                // One hot sample or prolonged loss of telemetry ends the load.
+                if (s.MarginC <= LabTestPlan.MarginStopC && (double.IsFinite(cfg.MaxTempC) || cfg.Phases.Any(p => p.Kind == LabPhase.Sweep)))
+                    Halt(LabResult.ByTemperature, Inv($"GPU thermal margin reached {s.MarginC} °C. Load stopped."));
                 if (s.TempC is { } c)
                 {
                     lastTemp = _now();
-                    hot = c >= cfg.MaxTempC ? hot + 1 : 0;
-                    if (hot >= 2) Halt(LabResult.ByTemperature, Inv($"the GPU reached {c} °C, the {cfg.MaxTempC:0} °C limit: stopped, not a pass or a crash"));
+                    if (c >= cfg.MaxTempC) Halt(LabResult.ByTemperature, Inv($"the GPU reached {c} °C, the {cfg.MaxTempC:0} °C limit: stopped, not a pass or a crash"));
                 }
                 else if (_now() - lastTemp > cfg.TelemetryLostSeconds)
                     Halt(LabResult.ByTelemetry, Inv($"NVML gave no temperature for {cfg.TelemetryLostSeconds:0} s: stopped, the card could not be watched"));
@@ -225,15 +237,27 @@ public sealed class LabRunner(LabConfig cfg, ILoadEngine engine, ISampler sample
         log?.Invoke($"phase {index + 1}/{cfg.Phases.Count} {kind} for {seconds:F0} s");
         if (kind == LabPhase.Solo) return RunSolo(index, seconds, ct, pr, t0);
         if (kind == LabPhase.Leap) return RunLeap(index, seconds, ct, pr, t0);
+        if (kind == LabPhase.Sweep) return RunSweep(index, seconds, ct, pr, t0);
+
+        DateTimeOffset? steady = null;
+        void CloseWindow()
+        {
+            if (steady is { } from) (pr.VfWindows ??= []).Add(new(from, DateTimeOffset.UtcNow));
+            steady = null;
+        }
 
         bool Compute(int threads)
         {
             uint iters = ctrl.Current;
             bool reference = ctrl.Launches == ctrl.WarmupLaunches || threads > maxRefThreads && ctrl.Frozen;
             if (reference) maxRefThreads = Math.Max(maxRefThreads, threads);
+            if (reference) CloseWindow();
+            else if (ctrl.Frozen && kind is LabPhase.Burn or LabPhase.Light) steady ??= DateTimeOffset.UtcNow;
             var o = kind == LabPhase.Latency ? engine.RunLatency(iters) : engine.RunCompute(iters, reference, threads);
             pr.Launches++;
             if (o.Error != null) { pr.Error = o.Error; pr.ErrorCode = o.ErrorCode; return false; }
+            if (ctrl.Frozen && !reference && o.ElapsedMs > 0 && kind is LabPhase.Burn or LabPhase.Light or LabPhase.Pulse)
+                pr.ComparedLaunches++;
             if (kind == LabPhase.Latency) pr.ChainErrors += o.Mismatches; else pr.ComputeMismatches += o.Mismatches;
             if (o.ElapsedMs > 0 && ctrl.Frozen) { frozenMs.Add(o.ElapsedMs); workSum += o.WorkUnits; msSum += o.ElapsedMs; threadSum += threads; }
             ctrl.Observe(o.ElapsedMs);
@@ -303,6 +327,7 @@ public sealed class LabRunner(LabConfig cfg, ILoadEngine engine, ISampler sample
                     break;
             }
         }
+        CloseWindow();
         pr.Seconds = Math.Round(_now() - t0, 1);
         pr.Completed = alive && !ct.IsCancellationRequested;
         _phase = -1;
@@ -356,6 +381,8 @@ public sealed class LabRunner(LabConfig cfg, ILoadEngine engine, ISampler sample
         // that warms onto the wall later in the phase is cut there too.
         double breadth = SoloRules.MaxBreadth;
         int holdFrom = SampleCount(), chunks = 0, fullChunks = 0;
+        double holdStart = _now();
+        var holdUtc = DateTimeOffset.UtcNow;
         var effs = new List<double>();
         bool fitting = true;
         while (solo.Alive && !ct.IsCancellationRequested && _now() - t0 < seconds)
@@ -390,6 +417,8 @@ public sealed class LabRunner(LabConfig cfg, ILoadEngine engine, ISampler sample
             breadth = next.Value;
             fitting = true;
             holdFrom = SampleCount(); chunks = 0; fullChunks = 0; effs.Clear();
+            holdStart = _now();
+            holdUtc = DateTimeOffset.UtcNow;
         }
         pr.SoloBreadth = breadth;
         pr.SoloSms = SoloRules.Players(engine.SmCount, breadth);
@@ -400,7 +429,11 @@ public sealed class LabRunner(LabConfig cfg, ILoadEngine engine, ISampler sample
         lock (_lock) hold = _samples.Skip(holdFrom).Where(x => x.Phase == index).ToList();
         double? smP50 = P50(hold.Select(x => (double?)x.SmMhz)), wattsP50 = P50(hold.Select(x => x.BoardW));
         pr.LimitW = P50(hold.Select(x => x.LimitW));
-        if (chunks > 0) (pr.Held, pr.HeldWhy) = SoloRules.Held(pr.EffMhz, smP50, pr.Fill ?? 0, wattsP50, pr.LimitW);
+        if (chunks < 3 || _now() - holdStart < SoloFitSeconds || hold.Count < 3 || effs.Count < chunks * SoloRules.FillHeld)
+            pr.HeldWhy = "insufficient steady work or clock telemetry after the last fit";
+        else
+            (pr.Held, pr.HeldWhy) = SoloRules.Held(pr.EffMhz, smP50, (double)fullChunks / chunks, wattsP50, pr.LimitW);
+        if (pr.Held == true) pr.VfWindows = [new(holdUtc, DateTimeOffset.UtcNow)];
         solo.Report();
         return FinishSolo(index, pr, t0, solo.Alive, ct);
     }
@@ -409,7 +442,7 @@ public sealed class LabRunner(LabConfig cfg, ILoadEngine engine, ISampler sample
     /// The leap (<see cref="LeapRules"/>): units calibrated as the soloist's, then cycles of <see cref="LeapRules.HeavySeconds"/>
     /// on the whole chip and <see cref="LeapRules.LightSeconds"/> on <see cref="LeapRules.LightBreadth"/> of it, the window moving
     /// on every chunk. Every chunk is judged, a wrong lane fails the phase and a hang shows as the GPU fault it leaves. Each
-    /// cycle's heavy half (its later half, once the clock has come down) and light half (its peak) say whether the clock leapt.
+    /// cycle's heavy half (its later half) and light half (two consecutive polls) say whether the clock leapt.
     /// </summary>
     private PhaseResult RunLeap(int index, double seconds, CancellationToken ct, PhaseResult pr, double t0)
     {
@@ -419,40 +452,37 @@ public sealed class LabRunner(LabConfig cfg, ILoadEngine engine, ISampler sample
         var heavies = new List<double>();
         var peaks = new List<double>();
         var effs = new List<double>();
-        int cycles = 0, leapt = 0;
+        var repeated = new List<double?>();
+        int cycles = 0, leapt = 0, valid = 0;
         while (solo.Alive && !ct.IsCancellationRequested && _now() - t0 < seconds)
         {
-            double hs = _now();
-            int heavyFrom = SampleCount();
-            while (solo.Alive && !ct.IsCancellationRequested && _now() - hs < LeapRules.HeavySeconds) solo.Play(1.0);
-            int heavyTo = SampleCount();
+            var heavy = PlayLevel(solo, pr, index, 1, LeapRules.HeavySeconds, ct);
             if (!solo.Alive || ct.IsCancellationRequested) break;
-            double ls = _now();
-            while (solo.Alive && !ct.IsCancellationRequested && _now() - ls < LeapRules.LightSeconds)
-                if (solo.Play(LeapRules.LightBreadth).Judgement?.EffMhz is { } e) effs.Add(e);
+            var light = PlayLevel(solo, pr, index, LeapRules.LightBreadth, LeapRules.LightSeconds, ct);
             if (!solo.Alive || ct.IsCancellationRequested) break;
-            List<LabSample> heavy, light;
-            lock (_lock)
-            {
-                heavy = _samples.Skip(heavyFrom).Take(heavyTo - heavyFrom).Where(x => x.Phase == index).ToList();
-                light = _samples.Skip(heavyTo).Where(x => x.Phase == index).ToList();
-            }
-            double? heavyMhz = P50(heavy.Skip(heavy.Count / 2).Select(x => (double?)x.SmMhz));
-            double? peakMhz = light.Max(x => (double?)x.SmMhz);
             cycles++;
-            if (heavyMhz is { } h) heavies.Add(h);
-            if (peakMhz is { } p) peaks.Add(p);
-            if (LeapRules.Leapt(heavyMhz, peakMhz)) leapt++;
+            if (heavy.Mhz is { } h) heavies.Add(h);
+            if (light.PeakMhz is { } p) peaks.Add(p);
+            if (light.EffMhz is { } e) effs.Add(e);
+            if (!heavy.Valid || !light.Valid || light.RepeatedMhz == null ||
+                light.EffMhz < light.RepeatedMhz * SoloRules.EffHeldRatio) continue;
+            valid++;
+            repeated.Add(light.RepeatedMhz);
+            if (LeapRules.Leapt(heavy.Mhz, light.RepeatedMhz)) leapt++;
         }
         pr.Leaps = cycles;
         pr.Leapt = leapt;
+        pr.ValidCycles = valid;
+        pr.RepeatedMhz = P50(repeated);
         pr.HeavyMhz = P50(heavies.Select(x => (double?)x));
         pr.PeakMhz = P50(peaks.Select(x => (double?)x));
         pr.SoloBreadth = LeapRules.LightBreadth;
         pr.SoloSms = SoloRules.Players(engine.SmCount, LeapRules.LightBreadth);
         effs.Sort();
         pr.EffMhz = effs.Count == 0 ? null : Math.Round(effs[effs.Count / 2], 1);
-        if (solo.Alive) (pr.Held, pr.HeldWhy) = LeapRules.Held(cycles, leapt, pr.HeavyMhz, pr.PeakMhz);
+        if (solo.Alive && valid < LeapRules.MinCycles)
+            pr.HeldWhy = $"only {valid} cycles had adequate SM fill, effective clocks and consecutive polls";
+        else if (solo.Alive) (pr.Held, pr.HeldWhy) = LeapRules.Held(cycles, leapt, pr.HeavyMhz, pr.RepeatedMhz);
         log?.Invoke(Inv($"leap: {leapt} of {cycles} cycles leapt, {pr.HeavyMhz} MHz heavy, {pr.PeakMhz} MHz peak"));
         solo.Report();
         return FinishSolo(index, pr, t0, solo.Alive, ct);
@@ -477,6 +507,7 @@ public sealed class LabRunner(LabConfig cfg, ILoadEngine engine, ISampler sample
         pr.WattsMax = mine.Select(x => x.BoardW).Max();
         pr.TempP50 = P50(mine.Select(x => (double?)x.TempC));
         pr.TempMax = mine.Select(x => (double?)x.TempC).Max();
+        pr.MinMarginC = mine.Select(x => x.MarginC).Min();
         pr.PState = mine.Where(x => x.PState != null).GroupBy(x => x.PState).OrderByDescending(g => g.Count()).Select(g => $"P{g.Key}").FirstOrDefault();
     }
 
@@ -511,7 +542,13 @@ public sealed class LabRunner(LabConfig cfg, ILoadEngine engine, ISampler sample
             {
                 var o = Play(1.0);
                 if (!Alive) break;
-                double perUnit = Math.Max(o.Judgement!.BusyMsMax, 0.001) / _units;
+                if (o.Judgement is not { ActiveBlocks: > 0, BusyMsMax: > 0 } || k == 2 && o.Judgement.Fill <= 0)
+                {
+                    Alive = false;
+                    pr.HeldWhy = "no active or identifiable SM work during calibration";
+                    break;
+                }
+                double perUnit = o.Judgement.BusyMsMax / _units;
                 _units = (uint)Math.Clamp(SoloChunkMs / perUnit, 8, 1u << 22);
             }
             pr.SoloUnits = _units;
@@ -559,7 +596,7 @@ public sealed class LabRunner(LabConfig cfg, ILoadEngine engine, ISampler sample
         var reasons = new List<string>();
         foreach (var p in phases)
         {
-            if (p.Kind is LabPhase.Solo or LabPhase.Leap && p.ComputeMismatches > 0)
+            if (p.Kind is LabPhase.Solo or LabPhase.Leap or LabPhase.Sweep && p.ComputeMismatches > 0)
                 reasons.Add($"{p.Kind}: {p.ComputeMismatches} wrong lane{(p.ComputeMismatches == 1 ? "" : "s")} (compute error): " +
                     string.Join(", ", (p.LaneMismatches ?? []).Select(m => $"SM {m.Sm} {m.Lane} x{m.Blocks}")) +
                     (p.MajorityLost == true ? "; a lane lost its majority" : ""));
@@ -576,11 +613,15 @@ public sealed class LabRunner(LabConfig cfg, ILoadEngine engine, ISampler sample
         if (phases.Count < planned || phases.Any(p => !p.Completed)) return (LabResult.Inconclusive, ["the run stopped before every phase finished"]);
         // a soloist whose clock never held its point passed nothing: the point did not run; a leap whose clock never leapt
         // made no jump to survive
-        var unheld = phases.Where(p => p.Kind is LabPhase.Solo or LabPhase.Leap && p.Held != true).ToList();
+        var unheld = phases.Where(p => p.Kind is LabPhase.Solo or LabPhase.Leap or LabPhase.Sweep && p.Held != true).ToList();
         if (unheld.Count > 0)
             return (LabResult.Inconclusive, unheld.Select(p => p.Held == false
                 ? p.Kind == LabPhase.Leap ? $"{p.Kind}: {p.HeldWhy}: no evidence" : $"{p.Kind}: the point did not hold ({p.HeldWhy}): no evidence"
                 : $"{p.Kind}: could not be judged ({p.HeldWhy ?? "no hold measured"})").ToList());
+        if (phases.Any(p => p.Launches <= 0 || p.Seconds <= 0))
+            return (LabResult.Inconclusive, ["a phase had no measured work"]);
+        if (phases.Any(p => p.Kind is LabPhase.Burn or LabPhase.Light or LabPhase.Pulse && p.ComparedLaunches == 0))
+            return (LabResult.Inconclusive, ["no compute launch was compared after warm-up and reference construction"]);
         if (phases.Sum(p => p.Seconds) < 10) return (LabResult.Inconclusive, ["under 10 s of load"]);
         return (LabResult.Pass, []);
     }

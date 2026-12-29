@@ -10,8 +10,9 @@ namespace Clocktail.Tests.Lab;
 
 public sealed class SymphonySafetyTests
 {
-    private sealed class Sensor(Func<uint?> read) : ITemperatureSensor
+    private sealed class Sensor(Func<uint?> read, int? margin = null) : ITemperatureSensor
     {
+        public int? ReadMargin() => margin;
         public uint? ReadTemperature() => read();
         public void Dispose() { }
     }
@@ -34,6 +35,16 @@ public sealed class SymphonySafetyTests
         Assert.False(monitor.WaitReady(TimeSpan.FromSeconds(2)));
         Assert.True(cancel.IsCancellationRequested);
         Assert.Equal("telemetry", monitor.Interrupted);
+    }
+
+    [Fact]
+    public void Low_thermal_margin_stops_the_oracle_even_below_the_user_limit()
+    {
+        using var cancel = new CancellationTokenSource();
+        using var monitor = new SafetyMonitor(() => new Sensor(() => 81, 2), 85, cancel);
+        Assert.False(monitor.WaitReady(TimeSpan.FromSeconds(2)));
+        Assert.True(cancel.IsCancellationRequested);
+        Assert.Equal("temperature", monitor.Interrupted);
     }
 
     [Fact]

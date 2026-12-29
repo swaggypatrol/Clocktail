@@ -71,6 +71,18 @@ public class SoloTests
     }
 
     [Fact]
+    public void Physical_SM_identifiers_can_have_holes_and_ties_have_no_majority()
+    {
+        Assert.Equal(new[] { 0, 2, 7 }, SoloRules.PhysicalIds([7, 2, 2, 0, 7, 0], 3));
+        Assert.Null(SoloRules.PhysicalIds([0, 2], 3));
+        Assert.Null(SoloRules.PhysicalIds([0, 256], 2));
+        var tied = SoloRules.Judge([1, 1, 1, 1, 2, 1, 1, 1], [0, 2], [3000, 3000], [1000, 1000], 1, [0, 2]);
+        Assert.True(tied.MajorityLost);
+        Assert.Null(SoloRules.Held(2955, 2955, 1, null, 600).Held);
+        Assert.Null(SoloRules.Held(2955, 2955, 1, 536, null).Held);
+    }
+
+    [Fact]
     public void The_window_moves_on_by_its_width_and_every_sm_plays_in_turn()
     {
         Assert.Equal(85, SoloRules.Players(170, 0.5));

@@ -1,6 +1,6 @@
 # Clocktail
 
-English | [简体中文](README.zh-CN.md) · [Changes since v0.9.9 and rollback instructions](docs/releases/v0.10.0.md)
+English | [简体中文](README.zh-CN.md) · [Changes since v0.10.0 and rollback instructions](docs/releases/v0.11.0.md)
 
 Clocktail lets an MCP client measure and tune the voltage–frequency curve of an NVIDIA GeForce RTX 50 GPU on Windows x64. It reads the effective curve from the driver, runs repeatable workloads, and records the voltages and clocks the GPU actually reached. The supported hardware path requires compute capability 12.0. B100, B200 and GB200 systems are outside that path.
 
@@ -14,7 +14,9 @@ npx -y clocktail@latest setup
 
 Setup shows its plan, backs up the selected clients' configurations and requests elevation to install the broker. Restart the client and ask it to run `card_report`. If several supported GPUs are present, set `CLOCKTAIL_GPU_PCI` to the same intended address (for example `0000:01:00.0`) in the MCP and broker environments. Restart both and check the reported PCI address.
 
-The default list contains 23 tools for inspection, V/F and memory trials, testing and recovery. For the full catalogue, including the curve editor, clock locks and game automation, run setup with `--full`. Manual stdio clients can launch `%LocalAppData%\Programs\Clocktail\clocktail-mcp.exe` with `--full`, or set `CLOCKTAIL_TOOLS=full`. Existing `--lite` setups continue to work.
+The default list contains 26 tools for inspection, V/F and memory trials, testing and recovery. For the full catalogue, including the curve editor, clock locks and game automation, run setup with `--full`. Manual stdio clients can launch `%LocalAppData%\Programs\Clocktail\clocktail-mcp.exe` with `--full`, or set `CLOCKTAIL_TOOLS=full`. Existing `--lite` setups continue to work.
+
+Use [`auto_tune`](docs/auto-tune.md) to search the working V/F curve and loaded XBAR/SYS clocks. Preview with `previewOnly=true`. Supply `gameProcess` and follow `lab_status` to compare the same scene against the starting settings. Check `result.performance_validated` for a gaming gain. Only a separately approved trial becomes daily.
 
 To install the code from a pull request, download the `clocktail-pr-windows-setup` artifact from its Windows CI run and extract it. From that directory in PowerShell, use the enclosed package for both setup and verification.
 
@@ -27,8 +29,8 @@ npx --yes --package "$package" clocktail verify
 ## Measure a curve point
 
 1. Run `card_report` to identify the GPU, driver, current settings and any offsets left by other utilities. Use `limiter` and `curve_around` at the voltage reached by your workload. Choose a point index from this card's curve.
-2. Run `lab_test` with the chosen `targetPoint`. The `aria` profile checks FP32 results against a CPU reference. The default `core` profile exercises sustained load, high clocks and heavy/light transitions. Keep the workload, seed where applicable, power limit and cooling comparable across trials.
-3. Inspect the workload verdict and each phase's `paired_samples`, `target_samples` and `most_sampled_vf`. A zero target count means the paired polls missed the requested point. A null count means the target or paired telemetry was unavailable. Sample counts describe visits within the phase window, including CPU checks and pauses.
+2. Run `lab_test` with the chosen `targetPoint`. The `aria` profile checks FP32 results against a CPU reference. The default `core` profile checks repeated 90 MHz transitions. The [`vf` profile](docs/lab.md) sweeps the load to measure more operating points. Keep the workload, seed where applicable, power limit and cooling comparable across trials.
+3. Check `workload_passed`, `target_vf_qualified` and `vf_coverage` separately. Qualification needs two continuous seconds at the exact voltage with measured clocks matching live driver readback. The default `targetClock` of `starting` also checks the initial frequency. Use `loaded` to follow thermal drift. `target_samples` includes pauses.
 4. With trial consent, call `begin_session`, change one region with `adjust_curve`, check the driver readback and repeat the same test. Use `data_points` for previous trial outcomes. Confirm the candidate under the intended application, at its normal operating temperature.
 5. Use `back_to_daily` to restore the previous settings, or inspect `preview_daily` and approve `keep_as_daily` to persist the candidate. Persistent profile changes also require the broker's Windows confirmation.
 

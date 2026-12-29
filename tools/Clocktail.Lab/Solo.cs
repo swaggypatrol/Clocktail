@@ -62,7 +62,7 @@ public static class SoloRules
     /// <summary>
     /// The blocks judge each other: every block that played computed the same work, so per lane the most frequent sum is
     /// the right one (on a tie the smallest) and a block that differs computed something wrong, on the SM it names. Fewer
-    /// than half agreeing on a lane: no block can be trusted (MajorityLost). <paramref name="playing"/>: the SMs meant to
+    /// than a strict majority agreeing on a lane: no block can be trusted (MajorityLost). <paramref name="playing"/>: the SMs meant to
     /// play; Fill counts those that ran at least <paramref name="blocksPerSm"/> blocks.
     /// </summary>
     public static SoloJudgement Judge(ReadOnlySpan<ulong> sums, ReadOnlySpan<uint> sm, ReadOnlySpan<ulong> cycles, ReadOnlySpan<ulong> ns,
@@ -79,7 +79,7 @@ public static class SoloRules
             foreach (int b in active) { ulong v = sums[b * SoloKernel.Lanes + lane]; counts[v] = counts.GetValueOrDefault(v) + 1; }
             if (counts.Count == 0) continue;
             var major = counts.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key).First();
-            if (major.Value * 2 < active.Count) lost = true;
+            if (major.Value * 2 <= active.Count) lost = true;
             foreach (int b in active) if (sums[b * SoloKernel.Lanes + lane] != major.Key) bad.Add((b, (int)sm[b], lane));
         }
         var perSm = new Dictionary<int, (double Mhz, int Blocks)>();
@@ -100,6 +100,12 @@ public static class SoloRules
 
     /// <summary>How many of <paramref name="sms"/> SMs play at <paramref name="breadth"/>: at least one.</summary>
     public static int Players(int sms, double breadth) => Math.Clamp((int)Math.Round(sms * breadth, MidpointRounding.AwayFromZero), 1, sms);
+
+    public static int[]? PhysicalIds(IEnumerable<uint> observed, int expected)
+    {
+        uint[] ids = [.. observed.Distinct().Order()];
+        return ids.Length == expected && ids.Length > 0 && ids[^1] < 256 ? [.. ids.Select(i => (int)i)] : null;
+    }
 
     /// <summary>The SMs that play in <paramref name="chunk"/>: a window of <paramref name="players"/> SM ids that moves on by its
     /// own width every chunk and wraps, so every SM plays in turn.</summary>
@@ -146,6 +152,7 @@ public static class SoloRules
     public static (bool? Held, string? Why) Held(double? effMhz, double? smMhzP50, double fill, double? wattsP50, double? limitW)
     {
         if (effMhz is not > 0 || smMhzP50 is not > 0) return (null, "no clock reading");
+        if (wattsP50 is not > 0 || limitW is not > 0) return (null, "no board power or enforced limit reading");
         if (limitW is > 0 && wattsP50 >= limitW * WallFraction)
             return (false, Inv($"on the power wall ({wattsP50:0} W of {limitW:0}): the limiter set the clock, not the curve"));
         if (fill < FillHeld) return (false, Inv($"only {fill:P0} of the chunks ran every SM meant to play (another program on the GPU?)"));
@@ -177,13 +184,13 @@ public static class LeapRules
     public const double LightSeconds = 1.5;
     /// <summary>The share of the SMs that play when the load lets go: ~300 W at the top on the reference card, as the games drew in the jump.</summary>
     public const double LightBreadth = 0.25;
-    /// <summary>A leap the clock made: the light half's highest reading at least this far over the heavy half's settled clock.</summary>
+    /// <summary>The lower of two adjacent light readings must clear the settled heavy clock by at least this much.</summary>
     public const double MinJumpMhz = 90;
     /// <summary>The share of the cycles whose clock must have leapt, and the fewest cycles, for a pass to be evidence.</summary>
     public const double MinJumpedShare = 0.5;
     public const int MinCycles = 3;
 
-    /// <summary>Whether the light half's peak leapt over the heavy half's settled clock.</summary>
+    /// <summary>Whether the light half's repeated peak cleared the heavy half's settled clock.</summary>
     public static bool Leapt(double? heavyMhz, double? peakMhz) => heavyMhz > 0 && peakMhz - heavyMhz >= MinJumpMhz;
 
     /// <summary>

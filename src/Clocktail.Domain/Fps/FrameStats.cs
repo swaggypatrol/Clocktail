@@ -245,6 +245,9 @@ public interface IFrameCapture
     /// <exception cref="InvalidOperationException">The capture could not start; the message says why.</exception>
     object Start(string dir, int seconds, string? process);
 
+    /// <summary>Bounded, process-specific capture for a live tuning trial. Never displace another capture.</summary>
+    object StartTrial(string dir, int pid) => throw new InvalidOperationException("trial frame capture unavailable");
+
     /// <summary>Stops the capture writing <paramref name="path"/>; another one running is left alone. Null stops whatever
     /// runs (what a client older than the path asks).</summary>
     object Stop(string? path);

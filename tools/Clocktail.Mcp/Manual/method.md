@@ -13,7 +13,16 @@ Support for each control is discovered at runtime; an unavailable sensor or unre
 4. Change an appropriate control, read it back, then compare repeatable workloads. Map voltage bands actually reached under load; do not assume a universal knee or voltage floor.
 5. Use both correctness tests and the user's workloads. No fixed MHz safety margin or stress-test duration proves stability on every chip.
 6. Record results and failures. Show `preview_daily` and obtain separate approval before keeping settings.
-By default `stress_test` and `lab_test` stop only when the card comes within 2 °C of NVIDIA's slowdown point; with a `maxTempC` they also stop there. `game_test` stops only at a `maxTempC` it is given, and the background sweeps (`tune_memory`, `tune_uncore`) make no thermal stop. NVIDIA's own protection stays active throughout.
+By default `stress_test` and `lab_test` stop only when the card comes within 2 °C of NVIDIA's maximum operating temperature; with a `maxTempC` they also stop there. `game_test` stops only at a `maxTempC` it is given, and the background sweeps (`tune_memory`, `tune_uncore`) make no thermal stop. NVIDIA's own protection stays active throughout.
+
+## Automatic curve and domain search
+`auto_tune(previewOnly=true)` reads the selected GPU, checks the working band and shows matching records. Start with the game closed. The run asks for trial consent itself. Set both `maxGainMhz` and `domainGainMhz` to zero to check and repair the existing curve. Search stops at the selected crash budget or temperature limit.
+
+Screening uses burn 12 s, solo 20 s and sweep 24 s. After a whole-band increase stalls, distinct heavy and light points held under load can justify separate band probes. Require a measured clock gain without excessive throughput loss. XBAR/SYS use paired comparisons from `tune_uncore`. Confirmation requires `vf` for 150 s and a separate 45 s C01 verification. Two repeated jumps of at least 90 MHz on the sweep add 30 s of Leap. Inspect `coverage`, `pairs`, `jump` and `oracle_verdict`. Unmeasured points remain untested.
+
+With `gameProcess` and a gain search, follow `lab_status`. Ask the player to run the same 72 s scene on request, alternating starting settings and candidate (A1/B1/A2/B2). Both candidate passes must beat both controls on the same metric. Only the final pass counts toward stability. Wait for the close prompt before exiting. Keep resolution, camera path, quality and frame cap fixed, with frame generation and dynamic resolution off. Use a second screen or client for status so the game stays in front. Each run uses a 5 s warm-up and two 36 s windows. Check delivered FPS, 1% lows, P99, stalls and actual clocks. Continue the requested loaded gameplay time. `compareGame=false` checks only game stability. An unsafe reference goes to repair without a performance claim.
+
+After a confirmed core fault, retest the lowered curve and revisit the failed voltage. A mixed game failure discards the domain gains. No repeatable improvement restores the starting configuration. Check `recovery_error` and `result`, even when the job is done. A temporary trial with `result.performance_validated=true` supports a gain for the measured scene. Use `back_to_daily` to revert or `preview_daily` and separate approval to keep it.
 
 ## Curve exploration
 To measure this card's own frequency/voltage behavior, use the curve and telemetry returned by the tools.

@@ -52,6 +52,7 @@ public sealed unsafe class CudaEngine : ILoadEngine
     private readonly ulong _dSoloSum, _dSoloSm, _dSoloCycles, _dSoloNs, _dSoloMask;
     private readonly ulong[] _soloSum = [], _soloCycles = [], _soloNs = [];
     private readonly uint[] _soloSm = [];
+    private int[]? _physicalSms;
     private readonly uint _soloGrid;
     private int _soloLaunches;
     private readonly ulong _dOut, _dErr, _dMem;
@@ -156,6 +157,15 @@ public sealed unsafe class CudaEngine : ILoadEngine
     {
         if (_dead) return SoloOutcome.Failed("the CUDA context is already dead");
         if (SoloUnavailable != null) return SoloOutcome.Failed(SoloUnavailable);
+        // CUDA's processor identifiers can have holes. Learn the actual IDs from a full
+        // calibration launch, including silent blocks. Keep rotating by logical position.
+        bool discovering = _physicalSms == null;
+        if (discovering) mask = Enumerable.Repeat(uint.MaxValue, 8).ToArray();
+        else
+        {
+            playing = playing.Select(i => _physicalSms![i]).ToArray();
+            mask = SoloRules.Mask(playing);
+        }
         int rc;
         fixed (uint* m = mask)
             if ((rc = _cu.MemcpyHtoDRaw(_dSoloMask, m, 32)) != 0) return SoloFailed("cuMemcpyHtoD(mask)", rc);
@@ -175,7 +185,13 @@ public sealed unsafe class CudaEngine : ILoadEngine
         if (++_soloLaunches == InjectAtComputeLaunch)
             for (int b = 0; b < _soloNs.Length; b++)
                 if (_soloNs[b] != 0) { _soloSum[b * SoloKernel.Lanes + 3] ^= 1UL << 3; break; }   // one block's mma8 lane, as a wrong MAC would arrive
-        return new SoloOutcome(ms, SoloRules.Judge(_soloSum, _soloSm, _soloCycles, _soloNs, SoloBlocksPerSm, playing));
+        if (discovering)
+        {
+            _physicalSms = SoloRules.PhysicalIds(_soloSm, SmCount);
+            playing = playing.Count == SmCount && _physicalSms != null ? _physicalSms : [];
+        }
+        var judgment = SoloRules.Judge(_soloSum, _soloSm, _soloCycles, _soloNs, SoloBlocksPerSm, playing);
+        return new SoloOutcome(ms, judgment);
     }
 
     private SoloOutcome SoloFailed(string fn, int rc)
@@ -217,7 +233,7 @@ public sealed unsafe class CudaEngine : ILoadEngine
         // threads only for the reference and before the freeze: replaying 64 every chunk kept the GPU idle ~50 ms of each
         // 200 (412 W in burn on the reference card).
         bool comparable = !isReference && _referenceIterations == iterations && _referenceThreads >= n;
-        int subset = isReference ? (light ? 8 : 1024) : comparable || light ? 0 : 64;
+        int subset = isReference ? (light ? 8 : 1024) : comparable ? 0 : light ? 2 : 64;
         long mismatches = VerifySubset(iterations, subset, n);
         if (isReference && (_referenceIterations != iterations || n > _referenceThreads))
         {
@@ -238,11 +254,10 @@ public sealed unsafe class CudaEngine : ILoadEngine
     private long VerifySubset(uint iterations, int subset, int threads)
     {
         if (subset <= 0) return 0;
-        int stride = Math.Max(1, threads / subset);
         long bad = 0;
         Parallel.For(0, subset, k =>
         {
-            uint gid = (uint)(k * stride);
+            uint gid = (uint)((long)k * (threads - 1) / Math.Max(1, subset - 1));
             if (gid >= (uint)threads) return;
             Span<float> expect = stackalloc float[Reference.FloatsPerThread];
             Reference.RotationThread(gid, iterations, expect);

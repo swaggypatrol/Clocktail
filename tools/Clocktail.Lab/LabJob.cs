@@ -4,6 +4,7 @@ using System.Text.Json;
 using Clocktail.Domain.Broker;
 using Clocktail.Domain.Ownership;
 using Clocktail.Domain.Platform;
+using Clocktail.Domain.Profiles;
 
 namespace Clocktail.Lab;
 
@@ -75,16 +76,27 @@ public abstract class LabJob(string stableId, string pci, int graceSeconds, stri
     /// writes go through and nobody else's do.
     /// <paramref name="key"/>: for a result ("stable", "crash"), the identity of the trial it measured (<see cref="TrialAt(out bool, out string?)"/>),
     /// which the service checks against the trial in force when it records it: the job may have let go of the card by then.</summary>
-    protected BrokerResponse? Broker(string kind, string? value = null, string op = BrokerRequest.OpExperiment, string? key = null)
+    protected BrokerResponse? Broker(string kind, string? value = null, string op = BrokerRequest.OpExperiment,
+        string? key = null, DateTimeOffset? gameLoadedAt = null)
     {
         if (op == BrokerRequest.OpExperiment && kind is "stable" or "crash" && string.IsNullOrWhiteSpace(key))
             return new BrokerResponse(false, "the measured trial's identity is unknown: no automatic result recorded; update the service and rerun", Code: BrokerCode.CannotWrite);
-        try { return Send(new BrokerRequest(op, stableId, Kind: kind, Value: value, Lease: RunId, Key: key)); }
+        try { return Send(new BrokerRequest(op, stableId, Kind: kind, Value: value, Lease: RunId, Key: key, GameLoadedAt: gameLoadedAt)); }
         catch (Exception e) when (e is IOException or InvalidDataException or ObjectDisposedException or TimeoutException) { return null; }
     }
 
     /// <summary>The transport boundary; protocol/state tests can exercise job cleanup without a service or a GPU.</summary>
     protected virtual BrokerResponse? Send(BrokerRequest request) => BrokerClient.TryCall(request);
+
+    protected virtual bool CaptureClocks => false;
+    protected virtual int? TemperatureLimit => null;
+
+    protected (Experiment? Session, FlightSample[] Samples)? Flight(bool domains)
+    {
+        var reply = Broker("flight", key: domains ? "domains" : null);
+        if (reply is not { Ok: true, Result: { } root } || !root.TryGetProperty("samples", out var samples)) return null;
+        return (root.GetProperty("experiment").Deserialize<Experiment>(), samples.Deserialize<FlightSample[]>() ?? []);
+    }
 
     /// <summary>Recheck the session in this job, after taking the card: an earlier entry-point check can be out of date.</summary>
     protected string? SessionProblem(string subject)
@@ -101,8 +113,8 @@ public abstract class LabJob(string stableId, string pci, int graceSeconds, stri
         ? $"failure recording {r.State}: {r.Detail}" : null;
 
     /// <summary>A failure may be followed by more candidates only after the service acknowledges its measured trial.</summary>
-    protected RecordingResult RecordFailure(string? trialId, string note) =>
-        FailureRecording = RecordingResult.From(Broker("crash", note, key: trialId), trialId);
+    protected RecordingResult RecordFailure(string? trialId, string note, DateTimeOffset? gameLoadedAt = null) =>
+        FailureRecording = RecordingResult.From(Broker("crash", note, key: trialId, gameLoadedAt: gameLoadedAt), trialId);
 
     /// <summary>Call after releasing the measurement lease: recovery must give the card back before another trial.</summary>
     protected bool RecordResetRecovery(string? stamp, string? trialId)
@@ -268,25 +280,58 @@ public abstract class LabJob(string stableId, string pci, int graceSeconds, stri
     {
         string json = Path.Combine(jobDir, $"run-{DateTime.UtcNow:HHmmssfff}.json");
         var psi = new ProcessStartInfo(labExe) { UseShellExecute = false, CreateNoWindow = true };
-        foreach (var a in new[] { "run", "--phases", phases, "--seconds", seconds.ToString(CultureInfo.InvariantCulture), "--json", json, "--gpu-pci", pci })
+        // C01 owns its CUDA context and its exact CPU reference. Keep it in a separate child
+        // under the same lease, watchdog, temperature stop and broker recorder as every load.
+        bool oracle = phases == "c01";
+        psi.ArgumentList.Add(oracle ? "c01" : "run");
+        if (!oracle) { psi.ArgumentList.Add("--phases"); psi.ArgumentList.Add(phases); }
+        foreach (var a in new[] { "--seconds", seconds.ToString(CultureInfo.InvariantCulture), "--json", json, "--gpu-pci", pci })
             psi.ArgumentList.Add(a);
         if (capMib is { } c) { psi.ArgumentList.Add("--mem-cap-mib"); psi.ArgumentList.Add(c.ToString(CultureInfo.InvariantCulture)); }
+        if (TemperatureLimit is { } limit) { psi.ArgumentList.Add("--max-temp-c"); psi.ArgumentList.Add(limit.ToString(CultureInfo.InvariantCulture)); }
+        var samples = new Dictionary<DateTimeOffset, FlightSample>();
         var started = DateTime.UtcNow;
+        var next = started;
+        void Collect()
+        {
+            if (!CaptureClocks) return;
+            if (Flight(domains: true) is { } f)
+                foreach (var s in f.Samples)
+                    if (s.At.UtcDateTime >= started) samples.TryAdd(s.At, s);
+            next = DateTime.UtcNow.AddSeconds(8);
+        }
+        Collect();
         using var p = Process.Start(psi) ?? throw new InvalidOperationException("the lab did not start");
         try
         {
             if (OperatingSystem.IsWindows()) _children?.Add(p);
-            var deadline = started.AddSeconds(seconds + graceSeconds + 30);
+            int duration = seconds + graceSeconds + (oracle ? 120 : 30);
+            var deadline = started.AddSeconds(duration);
             while (!p.WaitForExit(1000))
             {
                 if (StopAsked) return Failed(started, LabResult.ByStop, "stopped (lab_stop)");
-                if (DateTime.UtcNow > deadline) return Failed(started, LabResult.ByRunner, $"the lab did not finish within {seconds + graceSeconds + 30} s");
+                if (DateTime.UtcNow > deadline) return Failed(started, LabResult.ByRunner, $"the lab did not finish within {duration} s");
+                if (CaptureClocks && DateTime.UtcNow >= next) Collect();
             }
         }
         finally { ChildProcess.Stop(p); }
-        try { return JsonSerializer.Deserialize<LabResult>(File.ReadAllText(json), LabJson.Options) ?? Failed(started, LabResult.ByRunner, "an empty result"); }
+        try
+        {
+            var result = JsonSerializer.Deserialize<LabResult>(File.ReadAllText(json), LabJson.Options);
+            if (result == null) return Failed(started, LabResult.ByRunner, "an empty result");
+            if (result.Verdict == LabResult.Pass && p.ExitCode != 0)
+                return Failed(started, LabResult.ByRunner, $"worker returned a pass with exit code {p.ExitCode}");
+            if (CaptureClocks)
+            {
+                Collect();
+                foreach (var phase in result.Phases) phase.Loaded = LoadClocks.During(phase, samples.Values);
+            }
+            return result;
+        }
         catch (Exception e) when (e is IOException or JsonException) { return Failed(started, LabResult.ByRunner, $"the lab ended without a result (exit code {p.ExitCode})"); }
     }
+
+    protected virtual void BeforeMeasurement() { }
 
     /// <summary>A measurement the GPU was not shared in: a run that passed while other work shared the GPU (a screen saver
     /// drawing, a window, a download in a game launcher) is measured again every <see cref="SharedRetrySeconds"/> s until it
@@ -297,6 +342,7 @@ public abstract class LabJob(string stableId, string pci, int graceSeconds, stri
         var until = DateTime.UtcNow.AddMinutes(SharedWaitMinutes);
         while (true)
         {
+            BeforeMeasurement();
             var r = Measure(seconds, phases, capMib);
             if (!(r.Shared && r.Verdict == LabResult.Pass) || DateTime.UtcNow > until || StopAsked) return r;
             log?.Invoke(Inv($"other work shared the GPU ({r.BusyBeforePct:0} % busy before, {r.BusyAfterPct:0} % after, others hold {r.OthersVramMib} MiB): measuring again in {SharedRetrySeconds} s"));

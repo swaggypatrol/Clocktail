@@ -29,7 +29,7 @@ namespace Clocktail.Mcp.CurveEditor;
 /// </summary>
 public static class CurveModel
 {
-    public const int GridKhz = 7500;
+    public const int GridKhz = VfShapes.StepKhz;
     /// <summary>A rising offset step over this is a cliff, not tuning (the person's first number, 2026-11-01).</summary>
     public const int CliffStepKhz = 15000;
     /// <summary>Where the person's part starts when the curve has no cliff: the last point at or under 850 mV.</summary>
@@ -45,12 +45,8 @@ public static class CurveModel
     public static long Clock(IReadOnlyList<int> baseKhz, int i, int offsetKhz) => VfShapes.Landing((uint)Math.Max(1, baseKhz[i]), offsetKhz);
 
     /// <summary>What every point runs at, kHz: the highest landed clock at or below it (the driver's own reading).</summary>
-    public static long[] Effective(IReadOnlyList<int> baseKhz, IReadOnlyList<int> offsets)
-    {
-        var e = new long[offsets.Count];
-        for (int i = 0; i < e.Length; i++) e[i] = Math.Max(i > 0 ? e[i - 1] : 0, Clock(baseKhz, i, offsets[i]));
-        return e;
-    }
+    public static long[] Effective(IReadOnlyList<int> baseKhz, IReadOnlyList<int> offsets) =>
+        VfEffectiveCurve.Predict(baseKhz, offsets);
 
     /// <summary>The offset on the grid whose landed clock is nearest <paramref name="targetKhz"/> (the lower one on a tie).</summary>
     public static int OffsetFor(IReadOnlyList<int> baseKhz, int i, double targetKhz)

@@ -88,7 +88,10 @@ public sealed record DataPoint(
     int? XbarVdemandUv = null,
     /// <summary>The trial's other writes (<see cref="ExperimentTrial.Writes"/>).</summary>
     IReadOnlyList<ProfileWrite>? Writes = null,
-    DateTimeOffset? TrialAt = null);
+    DateTimeOffset? TrialAt = null,
+    // Keep the serialized identity of pre-existing points (including deletion markers) unchanged.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    FlightSample? GameFaultSample = null);
 
 /// <summary>
 /// An agent tuning the curve live while the person plays (the MCP server): the session and the trial in force, in
@@ -141,10 +144,11 @@ public sealed record Experiment(string Game, string? Note, DateTimeOffset Starte
         ReadLast(dataPath, 1000, includeDeleted: true).Count(p => p.Outcome == Crash && p.At >= StartedAt && p.Game == Game);
 
     /// <summary>The trial's data point with this outcome; null when there is no trial.</summary>
-    public DataPoint? Point(string outcome, DateTimeOffset at, string? note = null, uint? crashUv = null) =>
+    public DataPoint? Point(string outcome, DateTimeOffset at, string? note = null, uint? crashUv = null,
+        FlightSample? gameFaultSample = null) =>
         Trial is { } t
             ? new DataPoint(at, Game, outcome, Math.Round((at - t.At).TotalMinutes, 1), t.Change, t.AtUv, t.AtMhz, t.Curve, note, crashUv, t.PowerMw, t.NvvddMa, t.MsvddMa, t.MsvddRelUv, t.MsvddVminUv,
-                t.FanCurve, t.FanPct, t.MemoryKhz, t.XbarKhz, t.XbarVdemandUv, t.Writes, t.At)
+                t.FanCurve, t.FanPct, t.MemoryKhz, t.XbarKhz, t.XbarVdemandUv, t.Writes, t.At, gameFaultSample)
             : null;
 
     /// <summary>Whether a trial's change was the curve's (adjust_curve, flatten_curve, set_curve, shift_curve, the curve
@@ -152,8 +156,12 @@ public sealed record Experiment(string Game, string? Note, DateTimeOffset Starte
     /// fans the curve was merely on the card. By the change's words: a curve trial's data point also carries the session's
     /// earlier writes and wall, so the other fields do not tell. A core P0 offset trial moves every point too, but its data
     /// point's curve does not carry the offset, so it is left out rather than pinned at the wrong clock.</summary>
+    public static bool GameWithDomains(string change) =>
+        change?.StartsWith("auto_tune game domains ", StringComparison.Ordinal) == true;
+
     public static bool CurveChange(string change) =>
-        System.Text.RegularExpressions.Regex.IsMatch(change, @"MHz on points|flat top at|whole curve written|curve shifted|curve editor");
+        !string.IsNullOrEmpty(change) && !GameWithDomains(change) && System.Text.RegularExpressions.Regex.IsMatch(change,
+            @"MHz on points|flat top at|whole curve written|curve shifted|curve editor|^auto_tune (core|game) ");
 
     /// <summary>When the data point's trial went on the card: <see cref="DataPoint.TrialAt"/>, or for an older record
     /// without it, the moment less its minutes (rounded to 0.1 min, so up to 3 s off).</summary>
@@ -198,7 +206,15 @@ public sealed record Experiment(string Game, string? Note, DateTimeOffset Starte
 
     /// <summary>The last <paramref name="count"/> visible data points, oldest first; a line that does not parse is skipped.
     /// Safety/recovery callers can include deleted records; ordinary readers see the same history as the editor.</summary>
-    public static IReadOnlyList<DataPoint> ReadLast(string dataPath, int count, bool includeDeleted = false)
+    public static IReadOnlyList<DataPoint> ReadLast(string dataPath, int count, bool includeDeleted = false) =>
+        ReadPoints(dataPath, count, includeDeleted, crashesOnly: false);
+
+    // A run of uneventful trials must not push a known failure out of the search boundary.
+    // Respect the editor's deletion markers and retain only crashes while scanning the journal.
+    internal static IReadOnlyList<DataPoint> ReadCrashes(string dataPath) =>
+        ReadPoints(dataPath, int.MaxValue, includeDeleted: false, crashesOnly: true);
+
+    private static IReadOnlyList<DataPoint> ReadPoints(string dataPath, int count, bool includeDeleted, bool crashesOnly)
     {
         if (count <= 0 || !File.Exists(dataPath)) return [];
         string dir = DeletedDirectory(dataPath);
@@ -251,7 +267,7 @@ public sealed record Experiment(string Game, string? Note, DateTimeOffset Starte
                 {
                     if (pos == 0)
                     {
-                        TryAddLine(block.AsSpan(startOffset, end - startOffset), deleted, points);
+                        TryAddLine(block.AsSpan(startOffset, end - startOffset), deleted, points, crashesOnly);
                     }
                     else
                     {
@@ -262,7 +278,7 @@ public sealed record Experiment(string Game, string? Note, DateTimeOffset Starte
                     break;
                 }
 
-                TryAddLine(block.AsSpan(nl + 1, end - (nl + 1)), deleted, points);
+                TryAddLine(block.AsSpan(nl + 1, end - (nl + 1)), deleted, points, crashesOnly);
                 end = nl;
             }
         }
@@ -283,13 +299,14 @@ public sealed record Experiment(string Game, string? Note, DateTimeOffset Starte
         return total;
     }
 
-    private static void TryAddLine(ReadOnlySpan<byte> line, HashSet<string> deleted, List<DataPoint> points)
+    private static void TryAddLine(ReadOnlySpan<byte> line, HashSet<string> deleted, List<DataPoint> points, bool crashesOnly)
     {
         if (line.Length > 0 && line[^1] == (byte)'\r') line = line[..^1];
         if (IsBlankAscii(line)) return;
         try
         {
-            if (JsonSerializer.Deserialize<DataPoint>(line, Line) is { } p && (deleted.Count == 0 || !deleted.Contains(PointId(p))))
+            if (JsonSerializer.Deserialize<DataPoint>(line, Line) is { } p && (!crashesOnly || p.Outcome == Crash)
+                && (deleted.Count == 0 || !deleted.Contains(PointId(p))))
                 points.Add(p);
         }
         catch (JsonException) { }

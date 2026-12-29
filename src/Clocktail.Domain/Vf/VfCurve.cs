@@ -62,6 +62,21 @@ public sealed record VfCurveSnapshot(
 
     /// <summary>The offsets of points 0..N−1, in index order: what a V/F write owns.</summary>
     public int[] Offsets() => Points.Select(p => p.OffsetKhz).ToArray();
+
+    /// <summary>Nearest measured voltage, with the lower point winning ties.</summary>
+    public static VfPoint? Nearest(IReadOnlyList<VfPoint> points, uint uv)
+    {
+        if (points.Count == 0) return null;
+        int lo = 0, hi = points.Count - 1;
+        while (lo < hi)
+        {
+            int mid = lo + (hi - lo) / 2;
+            if (points[mid].VoltageUv < uv) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo > 0 && Math.Abs((long)points[lo - 1].VoltageUv - uv) <= Math.Abs((long)points[lo].VoltageUv - uv)
+            ? points[lo - 1] : points[lo];
+    }
 }
 
 /// <summary>
@@ -253,6 +268,15 @@ public sealed record VfControlSnapshot(VfLayoutId Layout, byte[] Info, byte[] Co
 /// </summary>
 public static class VfReader
 {
+    /// <summary>One telemetry look during validation. A nearby point across a missing VID is not
+    /// this point. Failure to read is missing evidence and must not replace the measured clock.</summary>
+    public static uint? CurrentEffectiveKhz(NvClient hw, GpuSession gpu, uint? uv)
+    {
+        if (uv is not > 0) return null;
+        try { return Read(hw, gpu).Points.FirstOrDefault(p => p.VoltageUv == uv)?.EffectiveKhz; }
+        catch (Exception e) when (e is InvalidDataException or InvalidOperationException or NvApiException) { return null; }
+    }
+
     public static VfCurveSnapshot Read(NvClient hw, GpuSession gpu)
     {
         var info = Get(hw, gpu, Slot.ClockClientClkVfPointsGetInfo, null, "V/F point information read");

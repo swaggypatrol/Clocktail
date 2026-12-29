@@ -135,11 +135,15 @@ public sealed partial class TuningTools
         "Record a crash of the trial that ran, then restore the user's kept daily profile or the captured original baseline when none exists. Driver resets are also recorded by the service; avoid attributing a failure twice.")]
     public string MarkCrash([Description("What happened and where (scene, loading, alt-tab).")] string note)
     {
+        var show = card.Broker(BrokerRequest.OpExperiment, "show");
+        if (!show.Ok) return Reply(show);
+        if (TrialId(show) is not { Length: > 0 } id)
+            return Out(new { success = false, error = "no identifiable trial in force", written = WriteOutcome.None });
         // The crash is recorded and the daily profile put back whatever the residency can say.
         string stays;
         try { stays = TrialStays(out var last) + last; }
         catch (Exception e) when (e is InvalidOperationException or InvalidDataException or IOException or Clocktail.Hw.NvApiException) { stays = ""; }
-        var r = card.Broker(BrokerRequest.OpExperiment, "crash", note + stays);
+        var r = card.Broker(BrokerRequest.OpExperiment, "crash", note + stays, key: id);
         var back = r.Result is { } res && res.TryGetProperty("back", out var b) && b.ValueKind == JsonValueKind.Object ? b : (JsonElement?)null;
         var point = r.Result is { } res2 && res2.TryGetProperty("point", out var p) ? p : (JsonElement?)null;
         return Applied(r with { Result = back }, point);

@@ -198,12 +198,12 @@ public sealed partial class TuningTools(Card card, Residency residency, LiveWatc
     });
 
     [McpServerTool(Name = "stress_test", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false), Description(
-        "Run NVIDIA's nvgwls stress tester on the current settings, sampling the actual operating point. Check failures against the trial that ran and record confirmed failures. The test holds a measurement lease. It stops within 2 °C of NVIDIA's slowdown point, and at maxTempC when one is given. No pass or fixed MHz margin guarantees stability in every workload.")]
+        "Run NVIDIA's nvgwls stress tester on the current settings, sampling the actual operating point. Check failures against the trial that ran and record confirmed failures. The test holds a measurement lease. It stops within 2 °C of NVIDIA's maximum operating temperature, and at maxTempC when one is given. No pass or fixed MHz margin guarantees stability in every workload.")]
     public string StressTest(
         [Description("0..100; 100 = continuous full load (default).")] int load = 100,
         [Description("Run length in seconds, 10..300 (default 60).")] int seconds = 60,
         [Description("What this run is meant to show, for the log.")] string? note = null,
-        [Description("Also stop the run if the GPU reaches this temperature, °C. Omitted: it stops only within 2 °C of NVIDIA's slowdown point. A stop is neither a pass nor a crash.")] int? maxTempC = null) => Guard(() =>
+        [Description("Also stop the run if the GPU reaches this temperature, °C. Omitted: it stops only within 2 °C of NVIDIA's maximum operating temperature. A stop is neither a pass nor a crash.")] int? maxTempC = null) => Guard(() =>
     {
         if (load is < 0 or > 100) throw new ArgumentException("load is 0..100");
         int? maxC = MaxTemp(maxTempC);

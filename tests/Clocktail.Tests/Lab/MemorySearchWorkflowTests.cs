@@ -80,7 +80,7 @@ public sealed class MemorySearchWorkflowTests : IDisposable
             _measures[Offset] = n;
             var result = phases.Split(',').Select(p => Alter(Offset, n, phases, new PhaseResult
             {
-                Kind = Enum.Parse<LabPhase>(p, true), Seconds = seconds / phases.Split(',').Length, Completed = true,
+                Kind = Enum.Parse<LabPhase>(p, true), Seconds = seconds / phases.Split(',').Length, Completed = true, Launches = 120,
                 Gbps = p == "memory" ? 1500 : null, LatencyNs = p == "latency" ? 500 : null,
                 MemMhzP50 = 13801 + Offset, TempP50 = 60, TempMax = 62,
             })).ToList();

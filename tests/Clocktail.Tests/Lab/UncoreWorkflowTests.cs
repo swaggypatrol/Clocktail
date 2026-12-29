@@ -112,6 +112,7 @@ public class UncoreWorkflowTests : IDisposable
             {
                 Kind = Enum.Parse<LabPhase>(p, true), Seconds = seconds, Completed = true,
                 Gbps = p == "l2" ? 4780 + _offset : 1570, SmMhzP50 = _offset == CliffOffset ? 1610 : 2970, TempMax = 60,
+                Loaded = new(20, _offset == CliffOffset ? 1610 : 2970, 2200 + _offset, 1800, new Dictionary<uint, int> { [950] = 20 }),
                 MemoryErrors = fault ? 1 : 0,
             }).ToList();
             return new("fake", "fake", 1024, 100, DateTime.UtcNow, DateTime.UtcNow, result,

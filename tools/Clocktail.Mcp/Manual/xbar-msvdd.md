@@ -7,7 +7,8 @@ Read the available clock domains, their rails, offset ranges, demands and curren
 `set_clock_ratio` requests a representable ratio; `set_voltage_boost` uses the path this GPU exposes. The voltage change resulting from a percentage is not assumed to be identical across boards.
 Higher crossbar clocks can help a cache/memory-sensitive workload but also change core clock, power or efficiency. Compare measured outcomes rather than requiring a particular rail/clock combination.
 ## Automated comparisons
-`tune_uncore` searches from the current card settings, or compares explicit `candidates`.
+`auto_tune` compares XBAR and SYS offsets individually and together. `tune_uncore` also explores voltage demand, ratio and boost, or compares explicit `candidates`. Use `sysMaxMhz` to include SYS in that search.
+Each requested clock change must appear under load in both pairs. A clock that stays pinned cannot win. A SYS change can qualify on DRAM bandwidth if L2 holds. Missing telemetry during comparison makes the evidence inconclusive.
 Search bounds and default increments describe its algorithm, not a hardware tuning envelope or a supplied daily profile.
 Candidates are compared A B B A using L2 bandwidth, DRAM bandwidth and core clock. Runs of one setting more than 2 % apart were disturbed: repeat the comparison before judging it.
 A search that ends early (lab_stop, disturbed twice) names nothing. A named best result is still a candidate for this GPU and workload, not a setting to apply to the whole series.

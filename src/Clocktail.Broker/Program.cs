@@ -201,6 +201,7 @@ static int Run()
         KeepRunning("the flight recorder", sampler.RunAsync);
         KeepRunning("the V/F history writer", ct => vfHistory.RunAsync(() => DateTimeOffset.Now, ct));
         dispatcher.HistoryStatus = () => vfHistory.Status.Wire();
+        dispatcher.RecentFlight = sampler.Recent;
         dispatcher.HungReason = id => sampler.Recorders.TryGetValue(id, out var r) ? FlightRecorder.HungNow(r.Freeze(), DateTimeOffset.Now) : null;
         // What only a watching agent may hold goes back when no agent has been heard from for 5 minutes.
         var lease = new TrialLease(dispatcher.Dispatch, targets.Ids, () => dispatcher.LastAlive, Log);
@@ -259,7 +260,7 @@ static int Run()
                                 Log($"gpu {id}: crash trace {trace}: {(point == null ? "no loaded sample before the hang" : $"{point.Describe()}, {point.Why}")}");
                             }
                             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log($"gpu {id}: crash trace not saved: {e.Message}"); }
-                            if (point?.Sample.CoreMv is { } mv) { crashUv[id] = mv * 1000; details.Add(point.Describe()); }
+                            if (point?.Sample.MeasuredUv is { } uv) { crashUv[id] = uv; details.Add(point.Describe()); }
                         }
                     }
                     finally   // the trace is for the record; the give-back must happen whatever became of it

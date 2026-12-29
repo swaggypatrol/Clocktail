@@ -20,6 +20,9 @@ The dialog runs outside the card operation lock. Only one confirmation can wait;
 `back_to_daily` and session cleanup restore the user's kept profile when present; otherwise they return Clocktail-owned changes to the recorded baseline. They do not implicitly erase another utility's settings.
 `stock` explicitly clears known non-stock settings and suspends any kept daily profile; original values for some controls are known only from recorded snapshots.
 
+## Automatic tuning
+Use `auto_tune` with `previewOnly=true` for a read-only plan. A run asks for its own trial consent. It searches V/F and loaded XBAR/SYS offsets. With `gameProcess`, follow `lab_status` to play the reference, close the game when prompted and repeat the same scene in A1/B1/A2/B2 order. A repair can skip the unsafe reference. The default temperature stop is 85 °C. Use `lab_stop` to cancel. Check `recovery_error`. A null result names nothing. Only `result.performance_validated=true` supports a game gain. A successful trial is temporary and keeping it needs separate approval.
+
 ## Suggested method
 1. Read settings and capabilities. Ask about the goal: performance, power, noise, temperature, or a specific workload.
 2. Measure a baseline on this GPU at representative temperature and load.
@@ -27,10 +30,10 @@ The dialog runs outside the card operation lock. Only one confirmation can wait;
 4. Change an appropriate control, read it back, then compare repeatable workloads. Map voltage bands actually reached under load; do not assume a universal knee or voltage floor.
 5. Use both correctness tests and the user's workloads. No fixed MHz safety margin or stress-test duration proves stability on every chip.
 6. Record results and failures. Show `preview_daily` and obtain separate approval before keeping settings.
-By default `stress_test` and `lab_test` stop only when the card comes within 2 °C of NVIDIA's slowdown point; with a `maxTempC` they also stop there. `game_test` stops only at a `maxTempC` it is given, and the background sweeps (`tune_memory`, `tune_uncore`) make no thermal stop. NVIDIA's own protection stays active throughout.
+By default `stress_test` and `lab_test` stop only when the card comes within 2 °C of NVIDIA's maximum operating temperature; with a `maxTempC` they also stop there. `game_test` stops only at a `maxTempC` it is given, and the background sweeps (`tune_memory`, `tune_uncore`) make no thermal stop. NVIDIA's own protection stays active throughout.
 
 ## Tool map
-Choose a testing goal: `lab_test` for V/F validation (default core profile, 150 s), `tune_memory` for memory search, `tune_uncore` for XBAR/ratio/boost search, and `game_test` or the user's game for graphics confirmation. `lab_test` also has memory/uncore/all workload profiles; explicit custom phases retain the old equal split. Follow background jobs with `lab_status` / `lab_stop`. Memory `best_mhz` is a confirmed recommendation; `edge_mhz` is the scan boundary. Other backends are optional cross-checks.
+Choose a testing goal: `lab_test` for V/F validation (default core profile, 150 s), `tune_memory` for memory search, `tune_uncore` for XBAR/ratio/boost search, and `game_test` or the user's game for graphics confirmation. Use `lab_test` profile `vf` for sustained pairs and `core` for strict jumps. Check `target_vf_qualified` alongside `workload_passed`. Other profiles include aria, symphony, memory, uncore and all; explicit custom phases retain the old equal split. Follow background jobs with `lab_status` / `lab_stop`. Memory `best_mhz` is a confirmed recommendation; `edge_mhz` is the scan boundary. Other backends are optional cross-checks.
 
 | Area | Tools |
 |---|---|

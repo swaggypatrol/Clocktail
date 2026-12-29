@@ -62,8 +62,8 @@ public sealed partial class TuningTools
             long prevLanded = VfShapes.Landing(pts[k - 1].BaseKhz, next[k - 1]);
             if (VfShapes.Landing(pts[k].BaseKhz, next[k]) >= prevLanded) break;
             long rawNeed = prevLanded - pts[k].BaseKhz;
-            int candidate = (int)(Math.Ceiling(rawNeed / 7500.0) * 7500);
-            while (VfShapes.Landing(pts[k].BaseKhz, candidate) < prevLanded) candidate += 7500;
+            int candidate = (int)Math.Ceiling(rawNeed / (double)VfShapes.StepKhz) * VfShapes.StepKhz;
+            while (VfShapes.Landing(pts[k].BaseKhz, candidate) < prevLanded) candidate += VfShapes.StepKhz;
             next[k] = candidate;
             lifted = k;
         }
@@ -108,7 +108,7 @@ public sealed partial class TuningTools
             bool liftedByLeft = i > 0 && p.EffectiveKhz <= points[i - 1].EffectiveKhz && (long)p.EffectiveKhz - p.OffsetKhz > p.BaseKhz && p.BaseKhz > 0;
             long bare = liftedByLeft ? p.BaseKhz : (long)p.EffectiveKhz - p.OffsetKhz;
             if (p.VoltageUv < fromUv && bare + next[p.Index] <= targetKhz) continue;
-            long want = (long)(Math.Floor((targetKhz - bare) / 7500.0) * 7500);
+            long want = (long)Math.Floor((targetKhz - bare) / (double)VfShapes.StepKhz) * VfShapes.StepKhz;
             if (want < next[p.Index]) next[p.Index] = (int)want;
         }
         return next;
@@ -231,22 +231,7 @@ public sealed partial class TuningTools
         catch (Exception e) when (e is InvalidOperationException or InvalidDataException or IOException or Clocktail.Hw.NvApiException or DriverBusyException) { return null; }
     }
 
-    private static VfPoint? Nearest(VfCurveSnapshot c, uint uv)
-    {
-        var pts = c.Points;
-        if (pts.Count == 0) return null;
-        int lo = 0, hi = pts.Count - 1;
-        while (lo < hi)
-        {
-            int mid = lo + (hi - lo) / 2;
-            if (pts[mid].VoltageUv < uv) lo = mid + 1;
-            else hi = mid;
-        }
-        if (lo == 0) return pts[0];
-        long leftDist = Math.Abs((long)pts[lo - 1].VoltageUv - uv);
-        long rightDist = Math.Abs((long)pts[lo].VoltageUv - uv);
-        return leftDist <= rightDist ? pts[lo - 1] : pts[lo];
-    }
+    private static VfPoint? Nearest(VfCurveSnapshot c, uint uv) => VfCurveSnapshot.Nearest(c.Points, uv);
 
     private static object Row(VfPoint p, int[] daily) => new
     {

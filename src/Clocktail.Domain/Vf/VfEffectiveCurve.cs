@@ -3,6 +3,16 @@ namespace Clocktail.Domain.Vf;
 /// <summary>Effective-frequency proofs for coupled P0/V/F writes, independent of any additive control model.</summary>
 public static class VfEffectiveCurve
 {
+    /// <summary>The driver holds the highest landed clock to the left, including the point itself.</summary>
+    public static long[] Predict(IReadOnlyList<int> bases, IReadOnlyList<int> offsets)
+    {
+        if (bases.Count != offsets.Count) throw new ArgumentException("one base clock is required per offset");
+        var clocks = new long[offsets.Count];
+        for (int i = 0; i < clocks.Length; i++)
+            clocks[i] = Math.Max(i == 0 ? 0 : clocks[i - 1], VfShapes.Landing((uint)Math.Max(1, bases[i]), offsets[i]));
+        return clocks;
+    }
+
     /// <summary>Returns the effective clock shift in kHz relative to the base at this point.</summary>
     public static long Displacement(VfPoint p) => (long)p.EffectiveKhz - p.BaseKhz;
 

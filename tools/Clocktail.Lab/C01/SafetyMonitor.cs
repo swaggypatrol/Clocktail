@@ -13,6 +13,8 @@ public sealed class SafetyMonitor : IDisposable
     private string? _reason;
     public string? Interrupted => Volatile.Read(ref _interrupted);
     public string? Reason => Volatile.Read(ref _reason);
+    public int? MinMarginC { get; private set; }
+    public uint? PeakC { get; private set; }
 
     public SafetyMonitor(Func<ITemperatureSensor> open, double maxTemp, CancellationTokenSource cancel, TimeSpan? lostAfter = null)
     {
@@ -27,8 +29,18 @@ public sealed class SafetyMonitor : IDisposable
                 while (!_stop.IsCancellationRequested)
                 {
                     uint? temp = sensor.ReadTemperature();
+                    if (sensor.ReadMargin() is { } margin)
+                    {
+                        MinMarginC = Math.Min(MinMarginC ?? margin, margin);
+                        if (margin <= Clocktail.Domain.Lab.LabTestPlan.MarginStopC)
+                        {
+                            Halt("temperature", $"GPU thermal margin reached {margin} °C. Load stopped.");
+                            return;
+                        }
+                    }
                     if (temp is { } t)
                     {
+                        PeakC = Math.Max(PeakC ?? t, t);
                         since.Restart();
                         if (t >= maxTemp) { Halt("temperature", $"GPU reached {t} °C, the {maxTemp:0} °C limit"); return; }
                         _ready.Set();

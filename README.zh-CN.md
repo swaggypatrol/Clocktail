@@ -1,6 +1,6 @@
 # Clocktail
 
-[English](README.md) | 简体中文 · [v0.9.9 之后的改动和回滚步骤（英文）](docs/releases/v0.10.0.md)
+[English](README.md) | 简体中文 · [v0.10.0 之后的改动和回滚步骤（英文）](docs/releases/v0.11.0.md)
 
 Clocktail 通过 MCP 在 Windows x64 上测量和调校 NVIDIA GeForce RTX 50 系列显卡的电压／频率曲线。它读取驱动实际生效的曲线，用可重复的负载校验计算结果，同时记录显卡在负载下到达的电压和频率。硬件调校路径要求 CUDA 计算能力 12.0。B100、B200 和 GB200 不在这条路径的支持范围内。
 
@@ -14,7 +14,9 @@ npx -y clocktail@latest setup
 
 安装器会展示计划、备份所选 MCP 客户端的配置，并为安装后台服务请求管理员权限。重启客户端，让它运行 `card_report`。如果机器上有多张受支持的卡，在 MCP 和后台服务的环境变量 `CLOCKTAIL_GPU_PCI` 中填入同一个目标 PCI 地址（例如 `0000:01:00.0`）。重启两者后，核对报告中的 PCI 地址。
 
-默认列出 23 个工具，覆盖读卡、V/F 与显存调试、测试和恢复。需要曲线编辑器、频率锁或自动游戏测试时，用 `--full` 再运行一次 setup。手动配置的客户端可以用 `--full` 启动 `%LocalAppData%\Programs\Clocktail\clocktail-mcp.exe`，也可以设置 `CLOCKTAIL_TOOLS=full`。已有的 `--lite` 配置继续有效。
+默认列出 26 个工具，覆盖读卡、V/F 与显存调试、测试和恢复。需要曲线编辑器、频率锁或自动游戏测试时，用 `--full` 再运行一次 setup。手动配置的客户端可以用 `--full` 启动 `%LocalAppData%\Programs\Clocktail\clocktail-mcp.exe`，也可以设置 `CLOCKTAIL_TOOLS=full`。已有的 `--lite` 配置继续有效。
+
+用 [`auto_tune`](docs/auto-tune.md) 一键搜索工作段 V/F 曲线，按负载下的实测频率联调 XBAR 和 SYS。`previewOnly=true` 只读预览。指定 `gameProcess` 后按 `lab_status` 提示复现同一场景，对照[实际游戏表现](docs/game-tuning.zh-CN.md)。核心故障按最小有效步长保形回退并复测。通过后保留临时试验，保存为 Daily 需另行批准。
 
 若要安装某个 PR 中的代码，从该 PR 的 Windows CI 下载并解压 `clocktail-pr-windows-setup`。在解压目录打开 PowerShell，用同一个安装包完成安装和校验。
 
@@ -27,8 +29,8 @@ npx --yes --package "$package" clocktail verify
 ## 测一个 V/F 点
 
 1. 用 `card_report` 核对显卡、驱动、当前设置，以及其他工具留下的偏移。用 `limiter` 查看限制因素，再用 `curve_around` 查看实际负载电压附近的曲线，从这张卡上选一个点号。
-2. 把点号作为 `targetPoint` 传给 `lab_test`。`aria` 用 CPU 参考结果逐位核对 FP32 运算。默认的 `core` 覆盖持续负载、高频和轻重负载切换。做前后对照时，保持工作负载、适用的随机种子、功耗上限和散热条件一致。
-3. 查看计算结果和每个阶段的 `paired_samples`、`target_samples`、`most_sampled_vf`。命中数为 0 表示有效的成对采样都没有命中目标。空值表示未指定目标点或缺少成对读数。计数对应整个阶段内的轮询，包含 CPU 校验和停顿。
+2. 把点号作为 `targetPoint` 传给 `lab_test`。`aria` 用 CPU 参考结果逐位核对 FP32 运算。默认的 `core` 检查重载、高频和至少 90 MHz 的重复跳频。[`vf` 模式](docs/vf-validation.zh-CN.md) 通过自适应扫载拓宽覆盖。做前后对照时，保持工作负载、适用的随机种子、功耗上限和散热条件一致。
+3. 分开看 `workload_passed`、`target_vf_qualified` 和 `vf_coverage`。目标点需要连续 2 秒匹配实测电压、频率和同期驱动回读。`targetClock` 默认 `starting`，还要求匹配启动频率。用 `loaded` 可以跟随热态回读。`target_samples` 包含暂停时的采样，只作参考。
 4. 经用户同意，用 `begin_session` 开启试验，调用 `adjust_curve` 调整一个区段，核对驱动回读，再重复同一负载。`data_points` 可回看历史试验。选出候选配置后，在实际应用和日常工作温度下复测。
 5. 用 `back_to_daily` 恢复原设置。若要长期保留，先看 `preview_daily`，再批准 `keep_as_daily`。持久化变更还需在后台服务弹出的 Windows 窗口中确认。
 

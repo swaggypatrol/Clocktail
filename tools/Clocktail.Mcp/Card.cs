@@ -194,7 +194,8 @@ public sealed partial class Card : IDisposable
     /// from the power monitor beside its current limit (the channels and limits read at most every 5 s: a trial can lower a
     /// limit, nothing else moves them). No curve: it does not move under load.</summary>
     public sealed record Sample(DateTimeOffset At, TelemetrySnapshot? Telemetry, uint? NvvddUv, uint? MsvddUv, MonitorReading? NvvddOut, MonitorReading? MsvddOut,
-        IReadOnlyDictionary<int, uint>? ClocksKhz = null, CurrentLimits? Limits = null, GpcVoltages.Reading? Gpc = null, double? MemoryC = null)
+        IReadOnlyDictionary<int, uint>? ClocksKhz = null, CurrentLimits? Limits = null, GpcVoltages.Reading? Gpc = null, double? MemoryC = null,
+        int ReadMs = 0, uint? EffectiveKhz = null)
     {
         /// <summary>A domain's clock from the driver's clock table (AllClocksLayout ids), MHz.</summary>
         public double? Mhz(int domain) => ClocksKhz != null && ClocksKhz.TryGetValue(domain, out var k) ? Math.Round(k / 1000.0) : null;
@@ -211,7 +212,7 @@ public sealed partial class Card : IDisposable
     private DateTime _monitorAt;
     public static readonly TimeSpan MonitorLayoutFor = TimeSpan.FromSeconds(5);
 
-    public Sample ReadSample(bool includeExtended = true)
+    public Sample ReadSample(bool includeExtended = true, bool includeVf = false)
     {
         using (_lane.Enter("a sample"))
         {
@@ -222,6 +223,7 @@ public sealed partial class Card : IDisposable
             uint? nvvdd = null, msvdd = null;
             if (_railMask is { } mask)
                 (nvvdd, msvdd) = RailsReader.PresentUvPair(Hardware, Session, mask);
+            uint? effective = includeVf ? VfReader.CurrentEffectiveKhz(Hardware, Session, nvvdd) : null;
             MonitorReading? nvvddOut = null, msvddOut = null;
             try
             {
@@ -244,7 +246,8 @@ public sealed partial class Card : IDisposable
                 gpc = GpcLocked();
                 memC = ThermChannels.MemoryC(Hardware, Session);
             }
-            return new Sample(DateTimeOffset.Now, t, nvvdd, msvdd, nvvddOut, msvddOut, clocks, _monitorLayout, gpc, memC);
+            return new Sample(DateTimeOffset.Now, t, nvvdd, msvdd, nvvddOut, msvddOut, clocks, _monitorLayout, gpc, memC,
+                EffectiveKhz: effective);
         }
     }
 
@@ -343,7 +346,7 @@ public sealed partial class Card : IDisposable
     /// <see cref="BrokerRequest.Key"/> (for an experiment "crash", the trial the run measured).</summary>
     public BrokerAnswer Broker(string op, string? kind = null, string? value = null, string? key = null, string? expectedProfileFingerprint = null)
     {
-        bool reads = op is BrokerRequest.OpPing or BrokerRequest.OpOwnership || kind is "show" or "saved" or "preview" or "preview-adopt" or "alive" or "quiet";
+        bool reads = op is BrokerRequest.OpPing or BrokerRequest.OpOwnership || kind is "show" or "saved" or "preview" or "preview-adopt" or "alive" or "quiet" or "flight" or "tuning-state";
         BrokerResponse? r;
         // Ping is service-wide and remains available when the worker cannot open a GPU.
         try { r = BrokerClient.TryCall(new BrokerRequest(op, op == BrokerRequest.OpPing ? null : StableId,

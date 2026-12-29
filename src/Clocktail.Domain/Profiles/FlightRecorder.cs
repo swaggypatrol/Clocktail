@@ -16,7 +16,17 @@ public sealed record FlightSample(
     double? Watts,
     double? TempC,
     uint? UtilPercent,
-    ulong? LimitReasons);
+    ulong? LimitReasons,
+    uint? XbarKhz = null,
+    uint? SysKhz = null,
+    uint? EffectiveKhz = null,
+    uint? CoreUv = null,
+    int? TempMarginC = null)
+{
+    // Pre-protocol-2 traces retained millivolts only. Newer ones preserve the actual rail.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public uint? MeasuredUv => CoreUv ?? (CoreMv <= uint.MaxValue / 1000 ? CoreMv * 1000 : null);
+}
 
 /// <summary>What the recorder says the GPU was doing when it hung, and why that sample.</summary>
 public sealed record CrashPoint(FlightSample Sample, double SecondsBeforeReset, string Why)
@@ -156,6 +166,20 @@ public sealed class FlightRecorder(TimeSpan keep)
     /// reads as 30-57 %) 25 % with at least 150 W behind it; an idle card draws well under that.</summary>
     public static bool Loaded(FlightSample s) =>
         s.CoreMv is > 0 && s.Watts is double w && w > 0 && (s.UtilPercent >= 60 || s.UtilPercent >= 25 && w >= 150);
+
+    /// <summary>A reported game fault without TDR has no two-second detection lag. Use a recent, responsive
+    /// sample of that trial only. Never infer a crash voltage from the idle readings at trial start.</summary>
+    public static FlightSample? LastLoaded(IReadOnlyList<FlightSample> samples, DateTimeOffset start, DateTimeOffset at)
+    {
+        var window = samples.Where(s => s.At >= start && s.At <= at).OrderBy(s => s.At).ToList();
+        var hang = Hang(window, at);
+        var end = hang?.Stopped ?? at;
+        var live = window.Where(s => (hang == null || s.At < end) && s.ReadMs < BlockedMs && s.ClockMhz > 0 && Loaded(s)).ToList();
+        if (live.Count == 0 || end - live[^1].At > HangEndsWithin) return null;
+        int i = live.Count - 1;
+        while (i > 0 && LettingGo(live[i], live[i - 1])) i--;
+        return end - live[i].At <= HangEndsWithin ? live[i] : null;
+    }
 
     /// <summary>A sample of the limit letting go, against the one before it: power down at least 10 % while the clock
     /// rose 15 MHz or more, or NVVDD 10 mV or more (a GPU doing less work at a higher point: the hang beginning).</summary>

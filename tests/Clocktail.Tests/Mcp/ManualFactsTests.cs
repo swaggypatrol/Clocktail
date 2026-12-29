@@ -48,9 +48,9 @@ public class ManualFactsTests
     [InlineData("xbar-msvdd", "Runs of one setting more than 2 % apart were disturbed")]           // UncoreSearch.Disturbed (0.3.4)
     [InlineData("xbar-msvdd", "A search that ends early (lab_stop, disturbed twice) names nothing")]
     [InlineData("memory", "marks nothing stable")]                                                 // MemorySweep.End (0.3.4)
-    [InlineData("controls", "stop only when the card comes within 2 °C of NVIDIA's slowdown point")]   // Nvgwls.MarginStopC (0.6.0)
-    [InlineData("stability", "stop only when the card comes within 2 °C of NVIDIA's slowdown point")]
-    [InlineData("power-thermal", "stop only when the card comes within 2 °C of NVIDIA's slowdown point")]
+    [InlineData("controls", "stop only when the card comes within 2 °C of NVIDIA's maximum operating temperature")]   // Nvgwls.MarginStopC (0.6.0)
+    [InlineData("stability", "stop only when the card comes within 2 °C of NVIDIA's maximum operating temperature")]
+    [InlineData("power-thermal", "stop only when the card comes within 2 °C of NVIDIA's maximum operating temperature")]
     [InlineData("controls", "stop under start, both within 0..120 °C")]                            // FanStopWrites.Invalid (0.6.0)
     [InlineData("why", "Clocktail does not write that lock")]                                      // LACT #1177: no hard P-state lock
     [InlineData("controls", "is a request, not a hard P-state lock")]                               // ClockLockCheck
@@ -86,8 +86,8 @@ public class ManualFactsTests
     [Fact]
     public void Nothing_says_there_is_no_default_thermal_stop()
     {
-        Assert.Contains($"within {Nvgwls.MarginStopC} °C of NVIDIA's slowdown point", ManualTools.Instructions);
-        Assert.Contains($"within {Nvgwls.MarginStopC} °C of NVIDIA's slowdown point", ManualTools.LiteInstructions);
+        Assert.Contains($"within {Nvgwls.MarginStopC} °C of NVIDIA's maximum operating temperature", ManualTools.Instructions);
+        Assert.Contains($"within {Nvgwls.MarginStopC} °C of NVIDIA's maximum operating temperature", ManualTools.LiteInstructions);
         foreach (var text in new[] { ManualTools.Instructions, ManualTools.LiteInstructions, ManualTools.Manual("controls"), ManualTools.Manual("method"),
                      ManualTools.Manual("stability"), ManualTools.Manual("power-thermal") })
         {

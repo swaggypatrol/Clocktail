@@ -14,7 +14,7 @@ Diagnose the actual device and operation; do not fall back to a supplied profile
 | Busy measurement or write window | Wait for it or stop the relevant job; concurrent changes invalidate attribution. |
 | Partial profile application | Explain `not_applied` and the affected groups; inspect the actual card state. |
 | Driver reset | Let recovery settle, then inspect trial data and current settings before further changes. |
-| Test stops hot | It reached the user's `maxTempC`, or (stress_test, lab_test) came within 2 °C of NVIDIA's slowdown point; the answer says which. Neither a pass nor proof the setting failed. |
+| Test stops hot | It reached the user's `maxTempC`, or (stress_test, lab_test) came within 2 °C of NVIDIA's maximum operating temperature; the answer says which. Neither a pass nor proof the setting failed. |
 | Benchmark is shared or disturbed | Close competing workloads or wait and repeat; do not select a tuning result from contaminated timing. |
 
 Update MCP, broker and lab together. Preserve recovery evidence and user profiles; do not delete them as a troubleshooting shortcut.

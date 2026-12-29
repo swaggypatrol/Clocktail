@@ -9,12 +9,14 @@ using Clocktail.Lab.Game;
 if (args.Length == 0 || args[0] is "-h" or "--help")
 {
     Console.WriteLine("""
-        clocktail-lab run --profile core|memory|uncore|all [--seconds N] [--json FILE] [--gpu-pci ID]
-        clocktail-lab run --phases burn,light,pulse,solo,leap,memory,latency,l2 --seconds N [--json FILE] [--gpu-pci ID] [--target-w W]
+        clocktail-lab run --profile core|vf|memory|uncore|all [--seconds N] [--json FILE] [--gpu-pci ID]
+        clocktail-lab run --phases burn,light,pulse,solo,leap,sweep,memory,latency,l2 --seconds N [--json FILE] [--gpu-pci ID] [--target-w W]
                           (custom schedules accept burn:30,solo:60,leap:60 with --seconds 150)
                           [--light-div N] [--mem-fraction F] [--mem-cap-mib M] [--inject-at N] [--max-temp-c C]
         clocktail-lab sweep-memory --job DIR      (the job's spec.json; detaches itself; status in DIR\status.json)
         clocktail-lab tune-uncore --job DIR       (the same, for the uncore tuner)
+        clocktail-lab auto-tune --job DIR         (V/F search, XBAR/SYS comparisons, optional game observation)
+        clocktail-lab tuning-protocol             (offline protocol version only)
         clocktail-lab game-test --job DIR         (the same, for the Quake II RTX game test)
         clocktail-lab vk-devices                  (the ray-tracing Vulkan devices, JSON; inventory only)
         clocktail-lab game-info --gpu-pci ID --device-id HEX --subsystem-id HEX
@@ -38,6 +40,9 @@ try
 {
     switch (args[0])
     {
+        case "tuning-protocol":
+            Console.WriteLine(Clocktail.Domain.Vf.TuningCard.Protocol.ToString(CultureInfo.InvariantCulture));
+            return 0;
         case "c01":
             return C01Command.Run(D("seconds", 180), D("intensity", 1), O("seed") ?? "5eed5eed5eed5eed",
                 D("max-temp-c", 85), O("gpu-pci"), O("json"));
@@ -96,6 +101,7 @@ try
         }
         case "sweep-memory":
         case "tune-uncore":
+        case "auto-tune":
         case "game-test":
         {
             string dir = O("job") ?? throw new ArgumentException("--job DIR is needed");
@@ -114,6 +120,9 @@ try
             void Log(string line) => logFile.WriteLine($"{DateTime.Now:HH:mm:ss} {line}");
             if (args[0] == "game-test")
                 return new GameTest(JsonSerializer.Deserialize<GameSpec>(specJson, LabJson.Options) ?? throw new InvalidDataException("spec.json is empty"), dir, self, Log).Run();
+            if (args[0] == "auto-tune")
+                return new AutoTuneJob(JsonSerializer.Deserialize<Clocktail.Domain.Lab.AutoTuneSpec>(specJson, LabJson.Options)
+                    ?? throw new InvalidDataException("spec.json is empty"), dir, self, Log).Run();
             return args[0] == "tune-uncore"
                 ? new UncoreTune(JsonSerializer.Deserialize<UncoreSpec>(specJson, LabJson.Options) ?? throw new InvalidDataException("spec.json is empty"), dir, self, Log).Run()
                 : new MemorySweep(JsonSerializer.Deserialize<SweepSpec>(specJson, LabJson.Options) ?? throw new InvalidDataException("spec.json is empty"), dir, self, Log).Run();

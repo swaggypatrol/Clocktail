@@ -20,6 +20,11 @@ public sealed partial class BrokerDispatcher
         string path = Experiment.PathBeside(target.Journal.Path), data = Experiment.DataPathBeside(target.Journal.Path);
         switch (req.Kind)
         {
+            case "tuning-state":
+                // Serialized with writes so a trial never starts from the middle of a profile apply.
+                return Ok(TuningCard.Read(_hw, target.Session, target.StableId, target.Vbios, target.Driver));
+            case "flight":
+                return Ok(new { experiment = Experiment.Load(path), samples = RecentFlight(target.StableId, req.Key == "domains") });
             case "show":
                 return Ok(new { success = true, path, data, experiment = Experiment.Load(path), points = Experiment.ReadLast(data, 20), vf_history = HistoryStatusOrNull() });
             case "begin":
@@ -35,6 +40,8 @@ public sealed partial class BrokerDispatcher
                 BrokerResponse? back = null;
                 if (Experiment.Load(path)?.Trial != null)
                 {
+                    if (a.TryGetProperty("only_if_idle", out var idle) && idle.ValueKind == JsonValueKind.True)
+                        return Fail("a trial is in force: the automatic job cannot replace it", BrokerCode.CannotWrite);
                     var leaving = LeaveBack(target, Experiment.Survived, "a new session began", out writes);
                     (closed, back) = (leaving.Point, leaving.Answer);
                     if (!leaving.Back)
@@ -107,6 +114,10 @@ public sealed partial class BrokerDispatcher
                 lock (_experiment)
                 {
                     var exp = Experiment.Load(path) ?? throw new InvalidOperationException("no experiment session is open; begin one first");
+                    if (a.TryGetProperty("expected_session", out var expected) &&
+                        (!expected.TryGetDateTimeOffset(out var session) || exp.StartedAt != session ||
+                         (Text(a, "expected_trial") ?? "") != (exp.Trial?.Id ?? "") || exp.Trial?.Ending != null))
+                        return Fail("the session or measured trial changed before the automatic write", BrokerCode.CannotWrite);
                     if (req.Lease is { Length: > 0 } job && exp.Trial is { } existing && existing.JobId != job)
                         return Fail("another trial is in force: the job cannot replace it", BrokerCode.CannotWrite);
                     // A trial written while the GPU hangs would be the one the coming reset is blamed on.
@@ -276,12 +287,33 @@ public sealed partial class BrokerDispatcher
             {
                 // The game fell to the desktop with no driver reset: nothing the broker can see, so the player says so.
                 // Key: the identity of the trial a run measured (stress_test, lab_test), checked here under the operation
-                // lock, so a trial written after the run cannot take its crash. Without one (mark_crash), the trial in force.
+                // lock, so a trial written after the run cannot take its crash. Older clients can omit it.
                 var inForce = Experiment.Load(path)?.Trial;
                 if (inForce == null) return Fail("no trial is in force; nothing to mark", BrokerCode.CannotWrite);
                 if (req.Key is { Length: > 0 } measured && inForce.Id != measured)
                     return Fail("the trial in force is not the one the run measured (another trial was written since): nothing recorded", BrokerCode.CannotWrite);
-                var (point, r, left, _) = LeaveBack(target, Experiment.Crash, req.Value ?? "the game crashed (reported by the player)", out var writes);
+                uint? uv = null;
+                FlightSample? gameFault = null;
+                if (req.GameLoadedAt is { } gameAt)
+                {
+                    if (string.IsNullOrWhiteSpace(req.Lease) || string.IsNullOrWhiteSpace(req.Key) ||
+                        req.Lease != inForce.JobId || inForce.Ending != null ||
+                        !inForce.Change.StartsWith("auto_tune game ", StringComparison.Ordinal) ||
+                        gameAt < inForce.At || gameAt > _host.Now || _host.Now - gameAt > TimeSpan.FromSeconds(15))
+                        return Fail("no matching recent game trial for the foreground sample", BrokerCode.CannotWrite);
+                    // The desktop, a launcher or another window may take over the GPU after a crash.
+                    // Never substitute a later, higher clock seen while waiting for the Windows event.
+                    var flight = RecentFlight(target.StableId, false);
+                    if (!flight.Any(s => s.At == gameAt && Lab.VfPoll.From(s).Loaded) ||
+                        FlightRecorder.LastLoaded(flight, inForce.At, gameAt) is not { MeasuredUv: > 0 } lastGameReading ||
+                        !Lab.VfPoll.From(lastGameReading).Loaded)
+                        return Fail("the foreground game reading was not found in this recorder", BrokerCode.CannotWrite);
+                    gameFault = lastGameReading;
+                    uv = lastGameReading.MeasuredUv;
+                }
+                else if (req.Key == null || Experiment.CurveChange(inForce.Change) || Experiment.GameWithDomains(inForce.Change))
+                    uv = FlightRecorder.LastLoaded(RecentFlight(target.StableId, false), inForce.At, _host.Now)?.MeasuredUv;
+                var (point, r, left, _) = LeaveBack(target, Experiment.Crash, req.Value ?? "the game crashed (reported by the player)", out var writes, uv, gameFault);
                 Log(target, $"Crash · reported · {point!.Game}", [   // the player, or a stress run that failed
                     $"What happened: {point.Note}",
                     $"Trial: {point.Change}, ran {point.Minutes} min; written at {Mv(point.AtUv)}, {point.AtMhz} MHz; {Limits(point)}",
@@ -321,7 +353,7 @@ public sealed partial class BrokerDispatcher
                     r.Result, r.Code);
             }
             default:
-                return Fail($"experiment needs show, begin, try, stable, crash, note, alive, quiet, release or end, not '{req.Kind}'", BrokerCode.BadRequest);
+                return Fail($"experiment needs show, tuning-state, flight, begin, try, stable, crash, note, alive, quiet, release or end, not '{req.Kind}'", BrokerCode.BadRequest);
         }
     }
 
@@ -339,7 +371,8 @@ public sealed partial class BrokerDispatcher
     }
 
     /// <summary>Leaves the trial in force (<see cref="Leave"/>) through <see cref="Back"/>; the writes for the log.</summary>
-    private Leaving LeaveBack(IGpuTarget target, string outcome, string? note, out IReadOnlyList<string> writes)
+    private Leaving LeaveBack(IGpuTarget target, string outcome, string? note, out IReadOnlyList<string> writes,
+        uint? crashUv = null, FlightSample? gameFault = null)
     {
         IReadOnlyList<string> logged = [];
         var leaving = Leave(target, outcome, note, p =>
@@ -347,7 +380,7 @@ public sealed partial class BrokerDispatcher
             var b = Back(target, p, out var w);
             logged = w;
             return b;
-        });
+        }, crashUv, gameFault);
         writes = logged;
         return leaving;
     }
@@ -479,7 +512,7 @@ public sealed partial class BrokerDispatcher
     /// run held off left the card running the trial under a record that said none.
     /// </summary>
     private Leaving Leave(IGpuTarget target, string outcome, string? note,
-        Func<DataPoint?, (BrokerResponse Answer, BrokerResponse PutBack)> back, uint? crashUv = null)
+        Func<DataPoint?, (BrokerResponse Answer, BrokerResponse PutBack)> back, uint? crashUv = null, FlightSample? gameFault = null)
     {
         var path = Experiment.PathBeside(target.Journal.Path);
         DataPoint? point = null;
@@ -487,11 +520,11 @@ public sealed partial class BrokerDispatcher
         {
             if (Experiment.Load(path) is { Trial: { } trial } exp)
             {
-                var written = Records(trial, outcome) ? exp.Point(outcome, _host.Now, note, crashUv) : null;
+                var written = Records(trial, outcome) ? exp.Point(outcome, _host.Now, note, crashUv, gameFault) : null;
                 if (written != null) Experiment.Append(Experiment.DataPathBeside(target.Journal.Path), written);
                 // The ending on record: a crash over anything else, otherwise the first (a trial marked stable ends too).
                 (exp with { Trial = trial with { Ending = written != null ? outcome : trial.Ending ?? outcome } }).Save(path);
-                point = written ?? exp.Point(outcome, _host.Now, note, crashUv);
+                point = written ?? exp.Point(outcome, _host.Now, note, crashUv, gameFault);
             }
         }
         var (answer, putBack) = back(point);

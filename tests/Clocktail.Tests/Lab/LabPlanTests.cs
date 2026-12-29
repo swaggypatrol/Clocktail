@@ -7,6 +7,7 @@ public class LabPlanTests
 {
     [Theory]
     [InlineData("core", 150, "burn,solo,leap")]
+    [InlineData("vf", 150, "burn,solo,sweep,pulse")]
     [InlineData("memory", 90, "memory,latency")]
     [InlineData("uncore", 60, "l2,memory")]
     [InlineData("all", 270, "burn,solo,leap,memory,latency,l2")]

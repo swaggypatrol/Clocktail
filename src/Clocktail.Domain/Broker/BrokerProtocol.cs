@@ -61,7 +61,10 @@ public sealed record BrokerRequest(
     DateTimeOffset? AnsweredAt = null,
     /// <summary>The complete profile snapshot approved by the person. keep/adopt/preset check it under the operation
     /// lock before changing the card or saved profile; a changed snapshot requires a new preview and confirmation.</summary>
-    string? ExpectedProfileFingerprint = null)
+    string? ExpectedProfileFingerprint = null,
+    /// <summary>For an observed game crash, bound the recorder to the last foreground load
+    /// of the job's game. The service looks up the reading itself, including its voltage.</summary>
+    DateTimeOffset? GameLoadedAt = null)
 {
     /// <summary>Curve behavior chosen by the broker for a trial or daily restoration.</summary>
     internal P0CurvePolicy P0Curve { get; init; }
@@ -115,7 +118,8 @@ public sealed record BrokerRequest(
     public const string OpProfile = "profile";
     /// <summary>
     /// Live tuning in a game (<see cref="Clocktail.Domain.Profiles.Experiment"/>), by <see cref="Kind"/>: "show" (the
-    /// session, the trial and the last data points); "begin" (<see cref="Value"/>: JSON {game, note}); "try" writes a
+    /// session, the trial and the last data points); "flight" (recent samples, key "domains" renews clock sampling);
+    /// "tuning-state" (read-only curve, limits and domains); "begin" (<see cref="Value"/>: JSON {game, note}); "try" writes a
     /// whole Core curve (<see cref="Value"/>: JSON {curve, change, at_uv, at_mhz, power_mw?, keep_curve?, context: [lines
     /// for the log]}) through <see cref="OpWrite"/> and makes it the trial in force, recording the one it replaces as
     /// survived; power_mw first writes a board power limit for the trial (a lower wall samples the curve lower down; a
@@ -131,7 +135,8 @@ public sealed record BrokerRequest(
     public const string OpExperiment = "experiment";
 
     /// <summary>A game's frame rate: <see cref="Kind"/> "start" (<see cref="Value"/> is JSON {seconds, process?}) starts a
-    /// PresentMon capture into the GPU's fps folder and answers its path (a capture already running ends); "stop"
+    /// PresentMon capture into the GPU's fps folder and answers its path (a capture already running ends).
+    /// "trial-start" checks the game trial, job and PID, uses QPC time and refuses to displace a capture. "stop"
     /// (<see cref="Value"/> JSON {path?}) ends the capture writing that path and leaves another one alone, and without a
     /// path ends whatever runs. Not a write: the card is untouched.</summary>
     public const string OpFps = "fps";

@@ -79,8 +79,9 @@ public class NotStockTests
     {
         var names = Tools.Select(t => t.Name!).ToHashSet();
         Assert.Subset(names, LiteMode.Tools.ToHashSet());
-        Assert.InRange(LiteMode.Tools.Count, 15, 25);
-        foreach (var t in new[] { "card_report", "curve_around", "data_points", "lab_test", "stock", "keep_as_daily", "stress_test", "begin_session" })
+        Assert.Equal(26, LiteMode.Tools.Count);
+        foreach (var t in new[] { "card_report", "curve_around", "data_points", "lab_test", "stock", "keep_as_daily", "stress_test", "begin_session",
+            "auto_tune", "lab_status", "lab_stop" })
             Assert.Contains(t, LiteMode.Tools);
         foreach (string tool in LiteMode.Tools)
             Assert.Matches($@"\b{tool}\b", ManualTools.LiteInstructions);

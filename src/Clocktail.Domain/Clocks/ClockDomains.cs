@@ -217,11 +217,18 @@ public sealed class ClockDomainOffsets(NvClient hw, OwnershipJournal journal, Ap
 
     public ClockControlEntry? ReadControl(GpuSession gpu, ClockTopologyEntry topo)
     {
+        try { return ReadControl(hw, gpu, topo); }
+        catch (Exception e) when (e is InvalidDataException or InvalidOperationException) { return null; }
+    }
+
+    public static ClockControlEntry ReadControl(NvClient client, GpuSession gpu, ClockTopologyEntry topo)
+    {
         var b = Spec(topo.Index).ReadBuffer();
-        var r = hw.Call(gpu, Slot.ClockClkDomainsGetControl, b);
-        if (!r.IsOk) return null;
-        try { return ClockDomainsParser.ParseControl(b, topo.Index); }
-        catch (InvalidDataException) { return null; }
+        var r = client.Call(gpu, Slot.ClockClkDomainsGetControl, b);
+        if (!r.IsOk) throw new InvalidOperationException($"clock-domain control read failed: {r}");
+        var control = ClockDomainsParser.ParseControl(b, topo.Index);
+        if (control.Type != topo.Type) throw new InvalidDataException("clock-domain type changed during readback");
+        return control;
     }
 
     public ClockDomainApplyResult Apply(GpuSession gpu, ClockDomainId domain, int offsetKhz, bool takeOver = false)

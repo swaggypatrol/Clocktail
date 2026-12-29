@@ -530,6 +530,78 @@ public class BrokerDispatcherTests : IDisposable
     private static BrokerRequest Curve(string value) =>
         new(BrokerRequest.OpWrite, Kind: VfWrites.Kind, Key: VfWrites.CoreKey, Value: value, EnableSlots: [nameof(Slot.ClockClientClkVfPointsSetControl)]);
 
+    [Fact]
+    public void A_game_error_binds_to_the_foreground_sample_even_when_a_launcher_is_now_loading_the_gpu()
+    {
+        var d = new BrokerDispatcher(new FakeVf().Install(), new Target(_journal, _sentinel, _gpu), _host, canWrite: true);
+        var start = _host.Now;
+        var game = new FlightSample(start.AddSeconds(2), 2, 2895, 955, 520, 70, 99, 0, 2_730_000, 1_835_000, 2_895_000, 955_000);
+        d.RecentFlight = (_, _) => [game, game with { At = start.AddSeconds(3), CoreMv = 1080, CoreUv = 1080000, ClockMhz = 3150 }];
+        Assert.True(d.FromClient(Exp("begin", """{"game":"demo","unattended":true,"max_crashes":2}""")).Ok);
+        var written = d.FromClient(Exp("try", JsonSerializer.Serialize(new
+        {
+            curve = "0*60,30000*67", change = "auto_tune game reference stamp", expected_session = start, expected_trial = "",
+        })) with { Lease = "auto-game" });
+        Assert.True(written.Ok, written.Error);
+        _host.Now = start.AddSeconds(4);
+        var request = Exp("crash", "demo Application Error") with
+        {
+            Lease = "auto-game", Key = TrialNow()!.Id, GameLoadedAt = game.At, Uv = 1_100_000
+        };
+        Assert.False(d.FromClient(request with { Lease = "other" }).Ok);
+        Assert.False(d.FromClient(request with { GameLoadedAt = start.AddSeconds(1) }).Ok);
+        Assert.False(d.FromClient(request with { GameLoadedAt = start.AddSeconds(5) }).Ok);
+        Assert.NotNull(TrialNow());
+        var result = d.FromClient(request);
+        Assert.True(result.Ok, result.Error);
+        var p = Assert.Single(Experiment.ReadLast(Experiment.DataPathBeside(_journal.Path), 5));
+        Assert.Equal(955_000u, p.CrashUv);
+        Assert.Equal(game, p.GameFaultSample);
+        Assert.Null(TrialNow());
+    }
+
+    [Fact]
+    public void Auto_job_checks_the_exact_session_and_trial_under_the_write_lock_and_binds_live_evidence()
+    {
+        var d = new BrokerDispatcher(new FakeVf().Install(), new Target(_journal, _sentinel, _gpu), _host, canWrite: true);
+        var start = _host.Now;
+        bool requested = false;
+        d.RecentFlight = (id, domains) =>
+        {
+            Assert.Equal("gpu-A", id);
+            requested = domains;
+            return [new(start.AddSeconds(-1), 1, 3030, 980, 520, 69, 99, 0),
+                new(start.AddSeconds(1), 1, 2850, 945, 510, 70, 98, 0, 2_700_000, 1_800_000),
+                new(start.AddSeconds(2), 1, 300, 800, 35, 68, 2, 0)];
+        };
+        var begin = Exp("begin", """{"game":"test","only_if_idle":true,"unattended":true,"max_crashes":1}""");
+        Assert.True(d.FromClient(begin).Ok);
+        BrokerRequest Put(DateTimeOffset session, string trial) => Exp("try", JsonSerializer.Serialize(new
+        {
+            curve = "0*60,30000*67", change = "auto_tune game playing ABC", expected_session = session, expected_trial = trial,
+        })) with { Lease = "auto-test" };
+        Assert.False(d.FromClient(Put(start.AddSeconds(-2), "")).Ok);
+        Assert.False(d.FromClient(Put(start, "absent")).Ok);
+        var write = d.FromClient(Put(start, ""));
+        Assert.True(write.Ok, write.Error);
+        var id = write.Result!.Value.GetProperty("trial").GetProperty("Id").GetString();
+        _host.Now = start.AddSeconds(3);
+        Assert.False(d.FromClient(begin).Ok);
+        Assert.False(d.FromClient(Put(start, "")).Ok);
+        Assert.False(d.FromClient(Exp("crash", "late") with { Key = "stale" }).Ok);
+        Assert.Equal(30_000, FakeVf.Offsets()[90]);
+        var read = d.FromClient(Exp("flight") with { Key = "domains" });
+        Assert.True(read.Ok && requested);
+        Assert.Equal(2_700_000u, read.Result!.Value.GetProperty("samples")[1].GetProperty("XbarKhz").GetUInt32());
+        Assert.True(d.FromClient(Exp("crash", "game fault") with { Key = id }).Ok);
+        Assert.False(requested);
+        var p = Assert.Single(Experiment.ReadLast(Experiment.DataPathBeside(_journal.Path), 5));
+        Assert.Equal(945_000u, p.CrashUv);
+        Assert.Equal(start, p.TrialAt);
+        Assert.Equal(0, FakeVf.Offsets()[90]);
+        Assert.Equal(BrokerCode.CrashBudget, d.FromClient(Put(start, "")).Code);
+    }
+
     /// <summary>
     /// Live tuning in a game: a crash while a trial is on the card is the trial's. It becomes a data point and the
     /// daily profile goes back on unchanged; only a crash with no trial in force steps the profile down (the user's
@@ -696,6 +768,37 @@ public class BrokerDispatcherTests : IDisposable
         Assert.True(d.Dispatch(Exp("end")).Ok);
         Assert.Equal(590_000u, _requests[0xfe]);
         Assert.Contains("Daily power limit · 590 W", File.ReadAllText(TuningLog.PathBeside(_journal.Path)));
+    }
+
+    [Fact]
+    public void Auto_tuning_keeps_the_crash_boundary_through_real_preset_loads_but_not_a_different_power_limit()
+    {
+        var d = Power();
+        static BrokerRequest P(string kind, string? value = null) => new(BrokerRequest.OpProfile, Kind: kind, Value: value);
+        DailyProfile Current() => DailyProfile.Load(DailyProfile.PathBeside(_journal.Path))!;
+        string data = Experiment.DataPathBeside(_journal.Path);
+        var card = Clocktail.Tests.Lab.TuneFixture.Card() with { Id = "gpu-A" };
+        Assert.True(d.Dispatch(P("wall", "450000")).Ok);
+        var initial = Current();
+        Assert.True(d.Dispatch(P("save", "sample")).Ok);
+        var failed = VfTuning.Translate(card, VfTuning.First(card), 30_000)!;
+        Experiment.Append(data, new(_host.Now, "demo", Experiment.Crash, 1,
+            $"auto_tune game B1 {TuningHistory.Binding(card, initial)}", null, null, failed.Curve, CrashUv: 950_000));
+        _host.Now = _host.Now.AddMinutes(1);
+        Assert.True(d.Dispatch(P("wall", "500000")).Ok);
+        Assert.False(Assert.Single(TuningHistory.Read(card, data, Current())).Applies);
+        for (int i = 0; i < 3; i++)
+        {
+            _host.Now = _host.Now.AddMinutes(1);
+            Assert.True(d.Dispatch(P("preset", "SAMPLE")).Ok);
+            var loaded = Current();
+            Assert.NotEqual(initial.KeptAt, loaded.KeptAt);
+            var history = TuningHistory.Read(card, data, loaded);
+            Assert.True(Assert.Single(history).Applies);
+            var search = new Clocktail.Domain.Lab.CurveSearch(card, history, new());
+            Assert.Null(search.Initial());
+            Assert.Equal(15_000, search.Raise(card)!.DeltaKhz);
+        }
     }
 
     /// <summary>Several daily profiles, kept by name (the user, 2026-10-20): save the daily profile as "quiet", switch to
@@ -2937,8 +3040,34 @@ public class BrokerDispatcherTests : IDisposable
     private sealed class FakeCapture : Clocktail.Domain.Fps.IFrameCapture
     {
         public readonly List<string?> Stops = [];
+        public readonly List<int> Pids = [];
+        public object StartTrial(string dir, int pid) { Pids.Add(pid); return new { path = Path.Combine(dir, "trial.csv") }; }
         public object Start(string dir, int seconds, string? process) => new { path = Path.Combine(dir, "x.csv") };
         public object Stop(string? path) { Stops.Add(path); return new { stopped = true }; }
+    }
+
+    [Fact]
+    public void A_frame_capture_for_auto_tune_needs_the_live_game_trial_its_owner_and_a_positive_pid()
+    {
+        var capture = new FakeCapture();
+        var d = new BrokerDispatcher(new FakeVf().Install(), new Target(_journal, _sentinel, _gpu), _host, canWrite: true, frames: capture);
+        var game = new ExperimentTrial(_host.Now, "0*127", "auto_tune game reference stamp", null, null, Id: "id", JobId: "job");
+        void Set(ExperimentTrial trial) => new Experiment("test", null, _host.Now, Trial: trial).Save(Experiment.PathBeside(_journal.Path));
+        bool Start(int pid, string key = "id", string job = "job") =>
+            d.Dispatch(new BrokerRequest(BrokerRequest.OpFps, Kind: "trial-start", Key: key,
+                Lease: job, Value: JsonSerializer.Serialize(new { pid }))).Ok;
+        Assert.False(Start(123));
+        Set(game with { Ending = Experiment.Crash });
+        Assert.False(Start(123));
+        Set(game with { Change = "auto_tune core confirm stamp" });
+        Assert.False(Start(123));
+        Set(game);
+        Assert.False(Start(0));
+        Assert.False(Start(-1));
+        Assert.False(Start(123, job: "other"));
+        Assert.False(Start(123, key: "stale"));
+        Assert.True(Start(123));
+        Assert.Equal([123], capture.Pids);
     }
 
     /// <summary>A capture has an owner: a stop names the file it is for, so ending one watch does not end a capture that

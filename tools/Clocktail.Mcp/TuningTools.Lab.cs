@@ -10,6 +10,7 @@ using Clocktail.Domain.Lab;
 using Clocktail.Domain.Ownership;
 using Clocktail.Domain.Platform;
 using Clocktail.Domain.Vf;
+using Clocktail.Hw;
 using ModelContextProtocol.Server;
 
 namespace Clocktail.Mcp;
@@ -103,26 +104,29 @@ public sealed partial class TuningTools
 
     /// <summary>Runs the selected workload and compares phase-window observations with an optional starting curve point.</summary>
     [McpServerTool(Name = "lab_test", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false), Description(
-        "Validate current settings by goal: core (default: burn, high-point solo and heavy/light leap), memory, uncore, all, aria or symphony. Each profile gives its key phases their own time. Advanced callers can choose custom phases instead. Verify the intended operating point actually ran; interrupted/shared or inconclusive measurements do not establish stability. It stops within 2 °C of NVIDIA's slowdown point, and at maxTempC when one is given.")]
+        "Validate current settings by goal. Core tests a strict 90 MHz jump. vf sweeps the load and reports sustained V/F pairs and coverage gaps. With targetPoint, a workload pass also needs two seconds of consecutive loaded matches at that voltage and the requested clock. Stops within 2 °C of NVIDIA's maximum operating temperature and at maxTempC when given.")]
     public string LabTest(
-        [Description("Advanced custom phases instead of a profile: burn, light, pulse, solo, leap, memory, latency, l2. Bare lists split seconds evenly (default 60 s); phase:seconds lists give individual durations. Omit for the core profile.")] string? phases = null,
-        [Description("Total run budget, up to 600 s. Omit for the profile's budget: core 150, memory 90, uncore 60, all 270, aria 180, symphony 330 s; for a phase:seconds schedule, its sum. Profiles can be lengthened; custom phases allow shorter screening runs, 10 s or more, at least 1 s per phase.")] int? seconds = null,
+        [Description("Custom phases: burn, light, pulse, solo, leap, sweep, memory, latency, l2. Bare lists split seconds evenly. A phase:seconds schedule assigns individual durations. Allow at least 24 s for sweep.")] string? phases = null,
+        [Description("Total budget up to 600 s. Defaults: core 150, vf 150, memory 90, uncore 60, all 270, aria 180, symphony 330 s. Custom schedules use their sum. Bare lists default to 60 s.")] int? seconds = null,
         [Description("Steer burn to this board power, W (default: no steering, every thread).")] double? targetW = null,
         [Description("Light: one thread in this many (default 64: 64 SMs busy).")] int lightDiv = 64,
         [Description("What this run is meant to show, for the log.")] string? note = null,
-        [Description("Also stop the run if the GPU reaches this temperature, °C. Omitted: it stops only within 2 °C of NVIDIA's slowdown point.")] int? maxTempC = null,
-        [Description("Test goal: core (default), memory, uncore, all, aria (C01) or symphony (Aria followed by core). Omit when giving custom phases.")] string? profile = null,
+        [Description("Also stop the run if the GPU reaches this temperature, °C. Omitted: it stops only within 2 °C of NVIDIA's maximum operating temperature.")] int? maxTempC = null,
+        [Description("Test goal: core (default), vf (burn, solo, adaptive sweep and pulse), memory, uncore, all, aria (C01) or symphony (Aria followed by core). Omit when giving custom phases.")] string? profile = null,
         [Description("Aria only: fraction of CUDA grid, 0.01..1 (default 1).")] double? intensity = null,
         [Description("Aria only: unsigned 64-bit hexadecimal input seed.")] string? seed = null,
-        [Description("Optional index from curve_around. Count samples matching its starting NVVDD and frequency in each phase.")] int? targetPoint = null) => Guard(() =>
+        [Description("Optional index from curve_around. Require the exact voltage and a sustained verified clock. A miss is inconclusive. This does not lock or write the point.")] int? targetPoint = null,
+        [Description("With targetPoint: starting requires the starting frequency and its live readback. loaded follows the driver's live effective frequency as the card heats up.")] string targetClock = "starting") => Guard(() =>
     {
         var plan = LabTestPlan.Create(profile, phases, seconds);
+        if (targetClock is not ("starting" or "loaded") || targetClock == "loaded" && targetPoint == null)
+            throw new ArgumentException("targetClock is starting or loaded. loaded requires targetPoint.");
         bool containsAria = plan.Stages.Any(s => s.Phase == "c01");
         if (!containsAria && (intensity != null || seed != null)) throw new ArgumentException("intensity and seed are for aria only");
         if (containsAria && targetW != null) throw new ArgumentException("targetW is not supported with aria");
         bool ariaOnly = containsAria && plan.Stages.Count == 1;
         return RunLabTest(plan, targetW, lightDiv, note, ariaOnly ? maxTempC ?? 85 : maxTempC,
-            containsAria ? intensity ?? 1 : null, containsAria ? seed ?? "5eed5eed5eed5eed" : null, targetPoint);
+            containsAria ? intensity ?? 1 : null, containsAria ? seed ?? "5eed5eed5eed5eed" : null, targetPoint, targetClock);
     });
 
     [McpServerTool(Name = "c01_test", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false), Description(
@@ -151,7 +155,7 @@ public sealed partial class TuningTools
 
     /// <summary>Holds the selected GPU while the workers run and reports their checks alongside the sampled V/F evidence.</summary>
     private string RunLabTest(LabTestPlan plan, double? targetW, int lightDiv, string? note, int? maxTempC,
-        double? c01Intensity = null, string? seed = null, int? targetPoint = null)
+        double? c01Intensity = null, string? seed = null, int? targetPoint = null, string targetClock = "starting")
     {
         string exe = LabExe() ?? throw new InvalidOperationException("clocktail-lab.exe is not beside this server: run npx -y clocktail@latest setup");
         int duration = plan.Seconds;
@@ -168,7 +172,6 @@ public sealed partial class TuningTools
         string dir = Path.Combine(Path.GetTempPath(), "clocktail-lab");
         Directory.CreateDirectory(dir);
         var samples = new List<Card.Sample>();
-        int hotRun = 0;
         double? stopC = null;
         string? hotWhy = null;
         int grace = (OperatingSystem.IsWindows() ? Clocktail.Domain.Platform.TdrSettings.Read() : null)?.StressGraceS ?? 30;
@@ -179,11 +182,14 @@ public sealed partial class TuningTools
         JsonElement? lab = null;
         var hold = HoldCard(aria ? "c01_test" : "lab_test", olderToo: true);
         Card.Look before;
+        Card.Look? after = null;
         VfPoint? target;
         var started = DateTime.UtcNow;
         try
         {
             before = card.Read();
+            if (Nvgwls.TooHot(before.Telemetry?.TemperatureC, before.Telemetry?.TempMarginC, maxC))
+                throw new InvalidOperationException("already at the temperature stop; no load started");
             target = ResolveTargetPoint(before.Curve.Points, targetPoint);
             started = DateTime.UtcNow;
             residency.StressUntil(DateTimeOffset.Now.AddSeconds(duration + grace + (symphony ? 240 : aria ? 120 : 30)));
@@ -207,16 +213,21 @@ public sealed partial class TuningTools
                         throw new InvalidOperationException("could not contain the lab worker");
                     _ = p.StandardError.ReadToEndAsync();
                     var deadline = DateTime.UtcNow.AddSeconds(seconds + grace + (command == "c01" ? 120 : 30));
-                    while (!p.WaitForExit(500))
+                    while (!p.WaitForExit(250))
                     {
                         try
                         {
-                            var sample = card.ReadSample();
+                            long tick = Stopwatch.GetTimestamp();
+                            var sample = card.ReadSample(includeVf: true) with { ReadMs = (int)Stopwatch.GetElapsedTime(tick).TotalMilliseconds };
                             samples.Add(sample);
-                            hotRun = Nvgwls.TooHot(sample.Telemetry?.TemperatureC, sample.Telemetry?.TempMarginC, maxC) ? hotRun + 1 : 0;
+                            if (Nvgwls.TooHot(sample.Telemetry?.TemperatureC, sample.Telemetry?.TempMarginC, maxC))
+                            {
+                                hot = true;
+                                stopC = sample.Telemetry?.TemperatureC;
+                                hotWhy = Nvgwls.HotWhy(stopC, maxC);
+                            }
                         }
                         catch (DriverBusyException) { }
-                        if (hotRun >= 2) { hot = true; stopC = samples[^1].Telemetry?.TemperatureC; hotWhy = Nvgwls.HotWhy(stopC, maxC); }
                         if (DateTime.UtcNow > deadline) hung = true;
                         if (hot || hung) break;
                     }
@@ -247,6 +258,9 @@ public sealed partial class TuningTools
                 lab = result.Report;
             }
             if (code != null && list.Contains("memory")) memoryOffset = MemoryOffsetMhz();
+            if (code == 0 && !hot && !hung)
+                try { after = card.Read(); }
+                catch (Exception e) when (e is DriverBusyException or InvalidOperationException or NvApiException) { }
         }
         finally
         {
@@ -268,7 +282,7 @@ public sealed partial class TuningTools
         double? busyAfter = lab is { } l7 && l7.TryGetProperty("busy_after_pct", out var ba) && ba.ValueKind == JsonValueKind.Number ? ba.GetDouble() : null;
         bool shared = lab is { } l8 && l8.TryGetProperty("shared", out var sh) && sh.ValueKind is JsonValueKind.True or JsonValueKind.False
             ? sh.GetBoolean() : others > 4096 || busy > 50 || busyAfter > 10;
-        // The lab stops itself at the person's maxTempC (it samples every 100 ms, this loop every 500 ms, so it is usually
+        // The lab stops itself at the person's maxTempC (it samples every 100 ms, this loop every 250 ms, so it is usually
         // first): the same thermal stop as one seen here, not an inconclusive run with nothing to do next.
         if (!hot && !hung && LabStoppedHot(lab, out double? labC))
         {
@@ -279,11 +293,14 @@ public sealed partial class TuningTools
         // The card's failure is a bad bit, a dead context or a driver reset; a lab that hung with no reset (a GPU hang brings
         // one within the TDR delay), crashed or wrote nothing is the runner's, and says nothing about the setting.
         bool failed = resets > 0 || labVerdict == "fail";
-        bool runner = !failed && !hot && (hung || code is not (0 or 4 or 5) || labVerdict == "none");
+        bool incomplete = labVerdict == "pass" && (code != 0 || !CompletedSchedule(plan, lab));
+        bool runner = !failed && !hot && (hung || code is not (0 or 4 or 5) || labVerdict == "none" || incomplete);
+        if (incomplete) reasons.Add("worker exit or measured work does not confirm the requested schedule");
         string verdict = resets > 0 ? $"driver reset ({resets}) during the run"
             : hung ? $"the lab did not finish within {duration + grace + (symphony ? 240 : aria ? 120 : 30)} s and no driver reset followed: the run's fault, not the card's"
             : hot ? string.Create(CultureInfo.InvariantCulture, $"thermal stop at {stopC:0} °C ({hotWhy}): stopped by lab_test, not a pass or a crash")
             : labVerdict == "none" ? $"the lab ended without a result (exit code {code})"
+            : incomplete ? "inconclusive"
             : labVerdict;
 
         IReadOnlyList<Card.Sample> held = samples.Count > 4 ? samples.Skip(4).ToList() : samples;
@@ -298,21 +315,62 @@ public sealed partial class TuningTools
         // ST02: each memory run that passed clean is kept by its setup (SameMemorySetup), and compared with the last one like it.
         object? memoryVsLast = null;
         if (lab is { } r && Phase(r, "memory") is { } mem)
-            memoryVsLast = KeepsMemoryRun(labVerdict, failed, shared, hot, hung)
+            memoryVsLast = KeepsMemoryRun(verdict, failed, shared, hot, hung)
                 ? KeepMemoryRun(mem, Phase(r, "latency"), r.TryGetProperty("buffer_mib", out var bm) ? bm.GetInt64() : 0, memoryOffset, xbarMhz)
                 : new { kept = false, note = "not kept or compared: only a run that passed, whole and with the GPU to itself, is a reference for later runs" };
 
         var observations = PhaseObservations(lab, samples, target);
+        bool workloadPassed = LabPassed(failed, hot, hung, runner, code, labVerdict);
+        bool vfProfile = plan.Profile == "vf";
+        bool sameCurve = after != null && before.Curve.Points.Select(p => (p.Index, p.VoltageUv, p.OffsetKhz))
+            .SequenceEqual(after.Curve.Points.Select(p => (p.Index, p.VoltageUv, p.OffsetKhz)));
+        bool sameDevice = lab is { } measured && SamePci(measured, card.PciBusId);
+        bool complete = observations.Select(o => o.phase).SequenceEqual(list);
+        var band = VfBand.Assess(before.Curve.Points
+                .Where(p => p.VoltageUv >= (before.NvvddVminUv ?? 0) && p.VoltageUv <= (before.NvvddMaxUv ?? uint.MaxValue)).ToArray(),
+            observations.Select(o => (o.phase ?? "", o.Dwell)), VfEvidence.TargetSeconds);
+        string? issue = !workloadPassed ? "the workload did not pass" : shared ? "the GPU was shared"
+            : resets != 0 ? "driver reset status is unknown" : !sameDevice ? "GPU identity was not verified"
+            : !sameCurve ? "curve readback changed or was unavailable" : !complete ? "incomplete phase telemetry" : null;
+        bool? qualified = TargetQualified(target, observations, issue == null, targetClock == "loaded");
+        if (issue == null && qualified == false) issue = $"the requested {targetClock} V/F pair was not verified for 2 continuous seconds under load";
+        if (issue == null && vfProfile) issue = band.Missing;
+        bool coverageRequired = vfProfile || target != null;
+        if (workloadPassed && coverageRequired && issue != null)
+        {
+            verdict = "inconclusive";
+            reasons.Add(issue);
+        }
         bool trial = hold.Trial != null;   // in force when the run began: the trial it measured
         string summary = string.Create(CultureInfo.InvariantCulture,
             $"Lab {plan.Profile}: {string.Join(",", list)}, {duration} s: {verdict}{(reasons.Count > 0 ? $" ({string.Join("; ", reasons)})" : "")}. Median clock {mhz} MHz, median NVVDD {mv} mV, max {held.Max(s => s.Telemetry?.TemperatureC)} °C")
             + (shared ? $"; other work shared the GPU ({others:0} MiB, {busy:0} %)" : "") + (note != null ? $". Purpose: {note}" : "");
-        if (target != null) summary += " " + TargetCoverageNote(target, observations);
+        if (target != null) summary += " " + TargetCoverageNote(target, observations) + $" Target clock {targetClock}, qualified {qualified}.";
+        if (vfProfile) summary += $" Sustained V/F voltages at points [{string.Join(",", band.Sustained)}], effective matches [{string.Join(",", band.Effective)}].";
         card.Broker(BrokerRequest.OpExperiment, "note", summary);
         bool crashRecorded = failed && RecordCrash(hold, resets, $"lab {string.Join(",", list)} {duration} s: {verdict}");
+        bool passed = workloadPassed && (!coverageRequired || issue == null);
+        var evidence = VfEvidenceLog.Save(LabDir(), new
+        {
+            schema = 1, started_utc = started, finished_utc = DateTime.UtcNow, driver = card.DriverVersion,
+            plan, trial_id = hold.TrialId, passed, workload_passed = workloadPassed, verdict, reasons, driver_resets = resets,
+            shared, same_device = sameDevice, same_curve = sameCurve, target, target_clock = targetClock,
+            target_vf_qualified = qualified, coverage = band, issue, observations,
+            starting_curve = before.Curve.Points, report = lab,
+            polls = samples.Select(s => new
+            {
+                s.At, s.ReadMs, s.NvvddUv, s.EffectiveKhz, clock_mhz = s.Telemetry?.GraphicsClockMhz,
+                util_pct = s.Telemetry?.GpuUtilPercent, temp_c = s.Telemetry?.TemperatureC,
+                margin_c = s.Telemetry?.TempMarginC, watts = s.Telemetry?.PowerWatts,
+                xbar_mhz = s.Mhz(Clocktail.Domain.Power.AllClocksLayout.Xbar),
+                sys_mhz = s.Mhz(Clocktail.Domain.Power.AllClocksLayout.Sys),
+            }),
+        });
         return Out(new
         {
-            passed = LabPassed(failed, hot, hung, runner, code, labVerdict),
+            passed,
+            evidence_path = evidence.Path, evidence_error = evidence.Error,
+            workload_passed = workloadPassed,
             verdict,
             profile = plan.Profile,
             planned_seconds = duration,
@@ -323,9 +381,16 @@ public sealed partial class TuningTools
             shared = shared ? $"other programs held {others:0} MiB of video memory and kept the GPU {busy:0} % busy before the run and {busyAfter:0} % after (a local AI model, a game, a screen saver drawing): speeds are not the card's alone; bits are judged all the same" : null,
             phases = lab is { } l4 && l4.TryGetProperty("phases", out var ph) ? ph : (JsonElement?)null,
             movements = lab is { } lm && lm.TryGetProperty("movements", out var mov) ? mov : (JsonElement?)null,
-            target_point = target == null ? null : new { index = target.Index, nvvdd_uv = target.VoltageUv, effective_khz = target.EffectiveKhz },
+            target_point = target == null ? null : new { index = target.Index, nvvdd_uv = target.VoltageUv, effective_khz = target.EffectiveKhz, clock = targetClock },
             phase_observations = observations,
-            target_vf_qualified = (bool?)null,
+            target_vf_qualified = qualified,
+            vf_coverage = new
+            {
+                minimum_continuous_seconds = VfEvidence.TargetSeconds, max_poll_gap_seconds = VfEvidence.MaxGapSeconds,
+                sustained_voltage_points = band.Sustained, matched_effective_points = band.Effective,
+                unmatched_effective_points = band.Uncovered, unmapped_uv = band.UnmappedUv, issue = issue ?? (vfProfile ? band.Missing : null),
+                scope = "loaded pairs only. Effective matches require the driver's readback during the same polls. Starting mode additionally requires the starting pair. No interpolation or whole-curve stability claim.",
+            },
             buffer_mib = lab is { } l5 && l5.TryGetProperty("buffer_mib", out var bmb) ? bmb.GetInt64() : (long?)null,
             card = new
             {
@@ -347,6 +412,7 @@ public sealed partial class TuningTools
                     ? "the soloist did not hold the point, so its pass is no evidence: close other GPU work, or lower the power the share draws (a lower point, or set_clock_lock lockMv on the point to test), and run it again"
                 : lab is { } l10 && Phase(l10, "leap") is { } lp && lp.TryGetProperty("held", out var lh) && lh.ValueKind == JsonValueKind.False
                     ? "the clock did not leap, so the leap's pass is no evidence: the whole chip did not hold the clock under the curve's top (a flat curve from the wall's voltage, or a high wall); run it at the daily wall with nothing else on the GPU"
+                : coverageRequired && issue != null ? issue + ". Inspect phase_observations before retesting. A coverage miss is not a crash."
                 : hasAria && labVerdict == "pass" ? "correctness passed; inspect paired V/F samples for each phase"
                 : null,
         });
@@ -373,6 +439,32 @@ public sealed partial class TuningTools
         return JsonSerializer.SerializeToElement(json);
     }
 
+    private static bool SamePci(JsonElement r, string expected)
+    {
+        if (r.TryGetProperty("movements", out var movements) && movements.ValueKind == JsonValueKind.Array)
+            return movements.GetArrayLength() > 0 && movements.EnumerateArray().All(m => SamePci(m, expected));
+        return r.TryGetProperty("pci", out var pci) && pci.ValueKind == JsonValueKind.String &&
+            PciAddress.Parse(expected) is { } id && PciAddress.Parse(pci.GetString()) == id;
+    }
+
+    public static bool CompletedSchedule(LabTestPlan plan, JsonElement? report)
+    {
+        if (report is not { ValueKind: JsonValueKind.Object } r ||
+            !r.TryGetProperty("phases", out var phases) || phases.ValueKind != JsonValueKind.Array ||
+            phases.GetArrayLength() != plan.Stages.Count) return false;
+        for (int i = 0; i < plan.Stages.Count; i++)
+        {
+            var p = phases[i];
+            if (p.ValueKind != JsonValueKind.Object || !p.TryGetProperty("kind", out var kind) ||
+                kind.ValueKind != JsonValueKind.String || !plan.Stages[i].CoveredBy(kind.GetString(), Num(p, "seconds"),
+                    p.TryGetProperty("completed", out var done) && done.ValueKind == JsonValueKind.True,
+                    Num(p, "launches"), Num(p, "compared_launches"),
+                    p.TryGetProperty("oracle_verified", out var verified) && verified.ValueKind == JsonValueKind.True))
+                return false;
+        }
+        return true;
+    }
+
     /// <summary>Looks up the requested point on the selected GPU before launching a workload.</summary>
     private static VfPoint? ResolveTargetPoint(IReadOnlyList<VfPoint> points, int? index) => index == null ? null :
         points.FirstOrDefault(p => p.Index == index) ?? throw new ArgumentException($"targetPoint {index} is absent from the current curve");
@@ -397,7 +489,19 @@ public sealed partial class TuningTools
         double? clock_mhz, double? nvvdd_mv, int paired_samples, SampledVf[] most_sampled_vf, int? target_samples)
     {
         public string scope => "phase-window polls including CPU checks and pauses; counts describe sampled visits";
+        [System.Text.Json.Serialization.JsonIgnore]
+        public VfStreak[] Dwell { get; init; } = [];
+        public double? target_longest_seconds { get; init; }
+        public double? target_loaded_longest_seconds { get; init; }
+        public object[] loaded_vf => [.. Dwell.OrderByDescending(d => d.LongestSeconds).ThenByDescending(d => d.Samples)
+            .Select(d => new { nvvdd_uv = d.Uv, clock_mhz = d.Mhz, samples = d.Samples, seconds = d.Seconds,
+                longest_seconds = d.LongestSeconds, effective_seconds = d.EffectiveSeconds,
+                longest_effective_seconds = d.LongestEffectiveSeconds })];
     }
+
+    public static bool? TargetQualified(VfPoint? target, IEnumerable<PhaseObservation> observations, bool cleanRun, bool loadedClock = false) =>
+        target == null ? null : cleanRun && observations.Any(o => o.Dwell.Any(d => (loadedClock ? d.Uv == target.VoltageUv : d.Matches(target)) &&
+            d.LongestEffectiveSeconds >= VfEvidence.TargetSeconds));
 
     /// <summary>Records how often the requested point was seen so later trials can be compared from the log.</summary>
     public static string TargetCoverageNote(VfPoint target, IReadOnlyList<PhaseObservation> observations)
@@ -405,7 +509,8 @@ public sealed partial class TuningTools
         var counts = observations.Select(p => p.target_samples is { } hits
             ? $"{p.phase} {hits}/{p.paired_samples}" : $"{p.phase} unavailable");
         return $"Target {target.Index} ({target.VoltageUv} uV, {target.EffectiveKhz} kHz), matching/paired polls: "
-            + (observations.Count == 0 ? "no measured phases" : string.Join(", ", counts)) + ".";
+            + (observations.Count == 0 ? "no measured phases" : string.Join(", ", counts)) + "."
+            + string.Create(CultureInfo.InvariantCulture, $" Longest verified match at starting frequency {observations.Select(o => o.target_longest_seconds).Max() ?? 0:0.00} s, with live frequency {observations.Select(o => o.target_loaded_longest_seconds).Max() ?? 0:0.00} s.");
     }
 
     /// <summary>Summarizes the most frequent V/F pairs read in each worker phase, including its CPU checks and pauses.</summary>
@@ -423,12 +528,44 @@ public sealed partial class TuningTools
             var common = paired.GroupBy(s => (nvvdd_uv: s.NvvddUv!.Value, clock_mhz: s.Telemetry!.GraphicsClockMhz!.Value))
                 .OrderByDescending(g => g.Count()).ThenBy(g => g.Key).Take(3)
                 .Select(g => new SampledVf(g.Key.nvvdd_uv, g.Key.clock_mhz, g.Count())).ToArray();
-            result.Add(new PhaseObservation(phase.TryGetProperty("kind", out var kind) ? kind.GetString() : null,
+            string? name = phase.TryGetProperty("kind", out var kind) ? kind.GetString() : null;
+            var windows = WorkWindows(phase, name, from, to);
+            var dwell = VfEvidence.Measure(window.Select(s => new VfPoll(s.At, s.ReadMs, s.NvvddUv, s.Telemetry?.GraphicsClockMhz,
+                s.Telemetry?.PowerWatts, s.Telemetry?.TemperatureC, s.Telemetry?.GpuUtilPercent, s.EffectiveKhz)), windows);
+            result.Add(new PhaseObservation(name,
                 from, to, window.Length, P50(window.Select(s => (double?)s.Telemetry?.GraphicsClockMhz)),
                 P50(window.Select(s => s.NvvddUv / 1000.0)), paired.Length, common,
-                target == null || paired.Length == 0 ? null : paired.Count(s => MatchesPoint(s, target))));
+                target == null || paired.Length == 0 ? null : paired.Count(s => MatchesPoint(s, target)))
+            {
+                Dwell = dwell,
+                target_longest_seconds = target == null ? null : dwell.Where(d => d.Matches(target))
+                    .Select(d => d.LongestEffectiveSeconds).DefaultIfEmpty().Max(),
+                target_loaded_longest_seconds = target == null ? null : dwell.Where(d => d.Uv == target.VoltageUv)
+                    .Select(d => d.LongestEffectiveSeconds).DefaultIfEmpty().Max(),
+            });
         }
         return result.ToArray();
+    }
+
+    private static List<VfWindow> WorkWindows(JsonElement phase, string? name, DateTimeOffset from, DateTimeOffset to)
+    {
+        if (name is not ("burn" or "light" or "solo" or "leap" or "sweep" or "c01") ||
+            !phase.TryGetProperty("completed", out var ok) || ok.ValueKind != JsonValueKind.True ||
+            Num(phase, "launches") is not > 0 ||
+            name is "burn" or "light" && Num(phase, "compared_launches") is not > 0 ||
+            name == "c01" && (Num(phase, "gpu_time_fraction") is not >= 0.5 ||
+                !phase.TryGetProperty("oracle_verified", out var oracle) || oracle.ValueKind != JsonValueKind.True) ||
+            name is "solo" or "leap" or "sweep" && (!phase.TryGetProperty("held", out var held) || held.ValueKind != JsonValueKind.True) ||
+            !phase.TryGetProperty("vf_windows", out var ws) || ws.ValueKind != JsonValueKind.Array) return [];
+        List<VfWindow> windows = [];
+        foreach (var w in ws.EnumerateArray())
+        {
+            if (w.ValueKind != JsonValueKind.Object || !w.TryGetProperty("from", out var a) || !w.TryGetProperty("to", out var b) ||
+                a.ValueKind != JsonValueKind.String || b.ValueKind != JsonValueKind.String ||
+                !a.TryGetDateTimeOffset(out var start) || !b.TryGetDateTimeOffset(out var end) || start < from || end > to) return [];
+            windows.Add(new(start, end));
+        }
+        return windows;
     }
 
     private static JsonElement? Phase(JsonElement lab, string kind) =>
@@ -594,11 +731,12 @@ public sealed partial class TuningTools
         return false;
     }
 
-    private (string Exe, Card.Look Look) JobPreflight()
+    private (string Exe, Card.Look Look) JobPreflight(bool requireSession = true)
     {
         string exe = LabExe() ?? throw new InvalidOperationException("clocktail-lab.exe is not beside this server: run npx -y clocktail@latest setup");
         var show = card.Broker(BrokerRequest.OpExperiment, "show");
-        if (!(show.Ok && show.Result is { } sr && sr.TryGetProperty("experiment", out var exp) && exp.ValueKind == JsonValueKind.Object))
+        if (!show.Ok) throw new InvalidOperationException(show.Error ?? "the service did not answer");
+        if (requireSession && !(show.Result is { } sr && sr.TryGetProperty("experiment", out var exp) && exp.ValueKind == JsonValueKind.Object))
             throw new InvalidOperationException("no session is open: begin_session first");
         if (TrialInForce(show) == true) throw new InvalidOperationException("a trial is in force: back_to_daily (or keep_as_daily) first, so the job starts from the daily profile");
         if (Running() is { } running) throw new InvalidOperationException($"a lab job is running already ({Path.GetFileName(running)}): lab_status, or lab_stop");
@@ -655,13 +793,14 @@ public sealed partial class TuningTools
     }
 
     [McpServerTool(Name = "tune_uncore", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false), Description(
-        "Run a background search or explicit candidate comparisons for available XBAR offset, voltage demand, ratio and boost controls. Start from current settings, not a supplied profile. Search bounds are algorithm parameters, not a tuning envelope. A B B A comparisons assess cache/DRAM speed and core cost; explicit candidates have no mandatory MHz/mV pairing. Restore the user's daily profile or baseline and keep nothing automatically.")]
+        "Run a background search or explicit candidate comparisons for XBAR, optional SYS, voltage demand, ratio and boost. A B B A compares actual loaded clocks, bandwidth and core cost. Restore daily or baseline at the end.")]
     public string TuneUncore(
         [Description("The highest XBAR offset the search should try, MHz (algorithm default 500, bounded by this GPU's reported range; not a recommended daily offset).")] int xbarMaxMhz = 500,
         [Description("Seconds the lab measures each run, 15..60 (default 20; a comparison is four runs).")] int seconds = 20,
         [Description("Settings to compare instead of the search, each A B B A against the settings on the card: " +
             "'XBAR MHz/demand mV/ratio/boost %' separated by ';', e.g. '400/50/0.9/100;400/50/0.925/100'. One outside the " +
-            "driver field encoding is refused; no reference-card cliff rule is enforced; at most 30.")] string? candidates = null) => Guard(() =>
+            "driver field encoding is refused; no reference-card cliff rule is enforced; at most 30.")] string? candidates = null,
+        [Description("Optional absolute SYS offset ceiling in MHz for the search. Omit for XBAR only.")] int? sysMaxMhz = null) => Guard(() =>
     {
         if (seconds is < 15 or > 60) throw new ArgumentException("seconds is 15..60");
         var list = Candidates(candidates);
@@ -670,17 +809,29 @@ public sealed partial class TuningTools
         var (xbarKhz, demandUv) = SettingsTools.Domain(card, ClockDomainId.Xbar);
         var (_, xbarTop) = OffsetRange(ClockDomainId.Xbar);
         int xbarMax = Math.Min(xbarMaxMhz, xbarTop);
-        if (list == null && xbarMax <= xbarKhz / 1000) throw new ArgumentException($"xbarMaxMhz must be above the XBAR offset on the card ({xbarKhz / 1000} MHz)");
+        if (!card.Broker(BrokerRequest.OpExperiment, "flight").Ok)
+            throw new InvalidOperationException("update the broker for loaded clock measurements");
+        int? sysMhz = null;
+        if (sysMaxMhz != null)
+        {
+            if (list != null) throw new ArgumentException("choose sysMaxMhz or an explicit list");
+            int sysKhz = SettingsTools.Domain(card, ClockDomainId.Sys).OffsetKhz;
+            if (sysKhz % 1000 != 0) throw new InvalidOperationException("cannot round a fractional SYS baseline");
+            sysMhz = sysKhz / 1000;
+            sysMaxMhz = Math.Min(sysMaxMhz.Value, OffsetRange(ClockDomainId.Sys).Max);
+            if (sysMaxMhz <= sysMhz) throw new ArgumentException("sysMaxMhz must exceed the current SYS offset");
+        }
+        if (list == null && sysMhz == null && xbarMax <= xbarKhz / 1000) throw new ArgumentException($"xbarMaxMhz must be above the XBAR offset on the card ({xbarKhz / 1000} MHz)");
         uint ratioRaw = card.WithDriver(ClockRatio.Read).Raw;
         // The boost on the path the card takes (set_voltage_boost's): the legacy byte on a 5090, whose NVVDD is kind 3.
         var boost = card.WithDriver((hw, s) => BoostReader.Observe(hw, s));
         var path = boost.DefaultRule(railsWritable: true) ?? throw new InvalidOperationException("this card has no boost path");
         int boostPct = (int)(path == BoostPath.Independent ? boost.IndependentPercent ?? 0 : boost.LegacyPercent);
-        var start = new { xbar_mhz = xbarKhz / 1000, demand_mv = demandUv / 1000, ratio_raw = ratioRaw, boost_pct = boostPct };
+        var start = new { xbar_mhz = xbarKhz / 1000, demand_mv = demandUv / 1000, ratio_raw = ratioRaw, boost_pct = boostPct, sys_mhz = sysMhz };
         var (job, dir, detached) = StartJob(exe, "uncore", "tune-uncore", new
         {
             stable_id = card.StableId, pci = card.PciBusId, curve = VfOffsets.Encode(look.Curve.Offsets()), start,
-            xbar_max_mhz = xbarMax, xbar_step_mhz = 50, demand_max_mv = 50, demand_step_mv = 10,
+            xbar_max_mhz = xbarMax, xbar_step_mhz = 50, sys_max_mhz = sysMaxMhz, demand_max_mv = 50, demand_step_mv = 10,
             ratio_max = 0.95, ratio_step = 0.025, boost_max_pct = (int)VoltBoost.MaxPercent, boost_step_pct = 25,
             seconds, warmup_seconds = 60, grace_seconds = 45, boost_key = path == BoostPath.Independent ? "independent" : "legacy", candidates = list,
         });
@@ -717,9 +868,13 @@ public sealed partial class TuningTools
     private IEnumerable<string> Jobs() => Directory.Exists(LabDir())
         ? Directory.GetDirectories(LabDir()).Where(d => IsJob(Path.GetFileName(d))).OrderByDescending(d => Directory.GetCreationTimeUtc(d)) : [];
 
-    /// <summary>A lab job's folder by its name: tune_memory's sweep-…, tune_uncore's uncore-…, game_test's game-….</summary>
-    public static bool IsJob(string name) => name.StartsWith("sweep-", StringComparison.Ordinal) || name.StartsWith("uncore-", StringComparison.Ordinal)
-        || name.StartsWith("game-", StringComparison.Ordinal);
+    /// <summary>A lab job's folder by its name, relative to this GPU's own job directory.</summary>
+    public static bool IsJob(string name) => name.IndexOfAny(['/', '\\', ':']) < 0 &&
+        (name.StartsWith("sweep-", StringComparison.Ordinal) || name.StartsWith("uncore-", StringComparison.Ordinal)
+        || name.StartsWith("game-", StringComparison.Ordinal) || name.StartsWith("auto-", StringComparison.Ordinal));
+
+    private string JobDirectory(string job) => IsJob(job) ? Path.Combine(LabDir(), job)
+        : throw new ArgumentException("use a job name returned by the lab");
 
     private static JsonObject? Status(string dir)
     {
@@ -728,29 +883,56 @@ public sealed partial class TuningTools
     }
 
     [McpServerTool(Name = "lab_status", ReadOnly = true, OpenWorld = false), Description(
-        "Where a lab job is: running, done, stopped or failed, and what to do next. tune_memory's sweep: every step so far " +
+        "Follow auto_tune's curve, loaded clocks, game coverage and crash backoffs. Where a lab job is: running, done, stopped or failed, and what to do next. tune_memory's sweep: every step so far " +
         "(offset, bandwidth, latency, memory clock, temperature, P-state, spread), raw paired comparisons, edge_mhz and candidate_mhz; best_mhz is set only after confirmation and recovery. failure_recording reports confirmed/rejected/unknown and the measured trial_id; unknown failure records stop further candidates. " +
         "tune_uncore: each comparison, the best setting and failure_recording; unresolved failures stop the search, and incomplete recovery suppresses recommendations. game_test: the step it plays, the levers applied, per pattern the " +
         "fps, clocks, power and temperature, the heavy → light jumps and how many leapt, the seconds near the curve's top, its " +
         "result (survived, failed, unjudged), recovery errors and why. With no job, the latest.")]
-    public string LabStatus([Description("The job (sweep-…, uncore-… or game-…); omit for the latest.")] string? job = null) => Guard(() =>
+    public string LabStatus([Description("The job (auto-…, sweep-…, uncore-… or game-…). Omit for the latest.")] string? job = null) => Guard(() =>
     {
-        string dir = job != null ? Path.Combine(LabDir(), Path.GetFileName(job)) : Jobs().FirstOrDefault() ?? throw new InvalidOperationException("no lab job has run on this card");
+        string dir = job != null ? JobDirectory(job) : Jobs().FirstOrDefault() ?? throw new InvalidOperationException("no lab job has run on this card");
         var s = Status(dir) ?? throw new InvalidOperationException($"{Path.GetFileName(dir)} has no status yet: it is starting, or its process ended before it wrote one");
         if ((string?)s["state"] == "running" && !Alive(dir))
             s["warning"] = "its process is not running (a reboot, or it was ended): the status stops where it got to; read its sweep.log";
         s["log"] = File.Exists(Path.Combine(dir, "sweep.log")) ? Path.Combine(dir, "sweep.log") : null;
+        if (Path.GetFileName(dir).StartsWith("auto-", StringComparison.Ordinal))
+        {
+            s["full_status"] = Path.Combine(dir, "status.json");
+            if (s["result"]?["trial_id"]?.GetValue<string>() is { } id)
+            {
+                var show = card.Broker(BrokerRequest.OpExperiment, "show");
+                var active = show.Ok ? TrialId(show) == id : (bool?)null;
+                s["trial_still_active"] = active;
+                if (active != true) s["next"] = active == false ? "Historical result. This trial is no longer active."
+                    : "Cannot verify whether this trial is still active. Check card_report first.";
+            }
+            // Keep the full comparisons on disk. Long tuning sessions must still fit in an MCP answer.
+            if (s["performance"] is JsonObject perf)
+            {
+                if (perf["attempts"] is JsonArray attempts) perf["attempt_count"] = attempts.Count;
+                perf.Remove("attempts");
+                foreach (var key in new[] { "reference", "candidate", "first_candidate", "repeat_reference" })
+                    if (perf[key] is JsonObject trace) trace.Remove("blocks");
+            }
+            foreach (string key in new[] { "runs", "comparisons", "faults" })
+                if (s[key] is JsonArray list)
+                {
+                    s[key + "_count"] = list.Count;
+                    while (list.Count > 8) list.RemoveAt(0);
+                    if (key == "faults") foreach (var item in list.OfType<JsonObject>()) item.Remove("curve");
+                }
+        }
         return s.ToJsonString(SnakeJson);
     });
 
     [McpServerTool(Name = "lab_stop", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false), Description(
-        "Request a lab job's stop (tune_memory, tune_uncore, game_test). Compute measurements poll within a second; " +
+        "Request a lab job's stop (auto_tune, tune_memory, tune_uncore, game_test). Compute measurements poll within a second; " +
         "game_test finishes its current bounded query/write and closes the game. The process is waited for before restoring " +
         "settings (game_test: the starting controls, otherwise the daily profile). Check lab_status for completion or " +
         "recovery errors; steps so far remain there. With no job, the one running.")]
-    public string LabStop([Description("The job (sweep-…, uncore-… or game-…) to end; omit for the one running.")] string? job = null) => Guard(() =>
+    public string LabStop([Description("The job (auto-…, sweep-…, uncore-… or game-…) to end. Omit for the one running.")] string? job = null) => Guard(() =>
     {
-        string dir = job != null ? Path.Combine(LabDir(), Path.GetFileName(job)) : Running() ?? throw new InvalidOperationException("no lab job is running");
+        string dir = job != null ? JobDirectory(job) : Running() ?? throw new InvalidOperationException("no lab job is running");
         if (!Directory.Exists(dir)) throw new InvalidOperationException($"no job {Path.GetFileName(dir)} on this card");
         File.WriteAllText(Path.Combine(dir, "stop"), DateTimeOffset.Now.ToString("O", CultureInfo.InvariantCulture));
         return Out(new { stopping = Path.GetFileName(dir), running = Alive(dir), next = "lab_status in a few seconds shows it stopped" });

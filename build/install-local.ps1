@@ -14,7 +14,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Source,                                                            # default: ..\out\game-test beside this script
+    [string]$Source,                                                            # the extracted bundle, or ..\out\game-test
     [string]$ClientDir  = (Join-Path $env:LOCALAPPDATA 'Programs\Clocktail'),   # what your agents run
     [string]$ServiceDir = (Join-Path $env:ProgramFiles 'Clocktail'),            # what the elevated service runs
     [string]$BackupRoot = (Join-Path $env:LOCALAPPDATA 'Clocktail'),
@@ -28,7 +28,7 @@ $ErrorActionPreference = 'Stop'
 # $PSScriptRoot is empty inside parameter defaults on some hosts, so the default is worked out here.
 if (-not $Source) {
     $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
-    $Source = Join-Path $here '..\out\game-test'
+    $Source = if (Test-Path -LiteralPath (Join-Path $here 'clocktail-mcp.exe')) { $here } else { Join-Path $here '..\out\game-test' }
 }
 
 # Windows PowerShell started from inside a PowerShell 7 window inherits 7's module path, which hides its own
@@ -74,7 +74,8 @@ function Wait-NewService([string]$broker) {
             $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
             $text = (& $broker status 2>$null | Out-String)
             $ErrorActionPreference = $old
-            # Only a service that knows guarded game sessions reports game_protocol: the old one does not.
+            # A running 0.10.0 service also answers game_protocol. Check the new capability for this bundle.
+            if ($RequireTuning -and ($text -notmatch '"tuning_protocol":\s*(\d+)' -or [int]$Matches[1] -ne $RequireTuning)) { continue }
             if ($text -match '"reachable":\s*true' -and $text -match '"game_protocol":\s*(\d+)') {
                 $protocol = $Matches[1]
                 $id = if ($text -match '"pid":\s*(\d+)') { $Matches[1] } else { '?' }
@@ -102,10 +103,20 @@ if ($Rollback) {
 
 # ---- check the bundle before touching anything ----
 $Source = (Resolve-Path -LiteralPath $Source).Path
+$manifest = Join-Path $Source 'clocktail-bundle.json'
+$bundle = if (Test-Path -LiteralPath $manifest) { Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json }
+$RequireTuning = if ($bundle -and $bundle.tuning_protocol -ge 1) { [int]$bundle.tuning_protocol } else { 0 }
 foreach ($f in $ClientFiles) {
     $p = Join-Path $Source $f
     if (-not (Test-Path -LiteralPath $p)) { throw "$f is missing from $Source. Publish the whole bundle first (docs\game-test.md)." }
     if ((Get-Item -LiteralPath $p).Length -lt 10MB) { throw "$f in $Source looks incomplete." }
+    if ($bundle -and (Hash $p).Replace('-', '') -ne $bundle.sha256.$f) { throw "$f differs from the bundle manifest. Extract the complete bundle again." }
+}
+if ($bundle -and $bundle.sha256.'PresentMon.exe') {
+    $pm = Join-Path $Source 'PresentMon.exe'
+    if (-not (Test-Path -LiteralPath $pm) -or (Hash $pm).Replace('-', '') -ne $bundle.sha256.'PresentMon.exe') {
+        throw 'PresentMon.exe is absent or differs from the bundle manifest.'
+    }
 }
 $agents = Running 'clocktail-mcp' $ClientDir
 $jobs   = Running 'clocktail-lab' $ClientDir

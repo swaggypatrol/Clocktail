@@ -3,14 +3,19 @@ using Clocktail.Hw;
 namespace Clocktail.Lab;
 
 /// <summary>One look at the card through NVML: what the load ran at. Null fields where NVML did not answer.</summary>
-public sealed record LabSample(double T, int Phase, double? BoardW, uint? TempC, uint? SmMhz, uint? MemMhz, uint? UtilPct, int? PState = null, double? LimitW = null);
+public sealed record LabSample(double T, int Phase, double? BoardW, uint? TempC, uint? SmMhz, uint? MemMhz, uint? UtilPct,
+    int? PState = null, double? LimitW = null, int? MarginC = null);
 
 public interface ISampler : IDisposable
 {
     LabSample Read(double t, int phase);
 }
 
-public interface ITemperatureSensor : IDisposable { uint? ReadTemperature(); }
+public interface ITemperatureSensor : IDisposable
+{
+    uint? ReadTemperature();
+    int? ReadMargin() => null;
+}
 
 /// <summary>
 /// NVML on the GPU the CUDA engine runs on, matched by PCI address (the two number cards differently; NVML writes an
@@ -41,8 +46,10 @@ public sealed class NvmlSampler : ISampler, ITemperatureSensor
         T? Try<T>(Func<T> f) where T : struct { try { return f(); } catch (NvmlException) { return null; } }
         return new(t, phase, Try(() => _nvml.PowerUsageMw(_h) / 1000.0), Try(() => _nvml.TemperatureC(_h)),
             Try(() => _nvml.ClockMhz(_h, NvmlClock.Graphics)), Try(() => _nvml.ClockMhz(_h, NvmlClock.Memory)), Try(() => _nvml.Utilization(_h).Gpu),
-            _nvml.PerformanceState(_h), Try(() => _nvml.PowerEnforcedMw(_h) / 1000.0));
+            _nvml.PerformanceState(_h), Try(() => _nvml.PowerEnforcedMw(_h) / 1000.0), ReadMargin());
     }
+
+    public int? ReadMargin() => _nvml.MarginTemperatureC(_h);
 
     public uint? ReadTemperature()
     {

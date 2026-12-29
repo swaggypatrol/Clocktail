@@ -54,17 +54,17 @@ public static class Nvgwls
 
     /// <summary>How close to NVIDIA's own slowdown point (NVML's temperature margin) a run may go: the one thermal stop
     /// stress_test and lab_test make by default.</summary>
-    public const int MarginStopC = 2;
+    public const int MarginStopC = Clocktail.Domain.Lab.LabTestPlan.MarginStopC;
 
-    /// <summary>stress_test's and lab_test's stop (two samples in a row): within <see cref="MarginStopC"/> °C of the
-    /// driver's slowdown point, or at the person's <paramref name="maxC"/> when they gave one. Neither a pass nor a failure
+    /// <summary>stress_test's and lab_test's stop criterion: within <see cref="MarginStopC"/> °C of the
+    /// driver's maximum operating temperature, or at the person's <paramref name="maxC"/> when they gave one. Neither a pass nor a failure
     /// of the settings. Nothing read is not a reason to stop.</summary>
     public static bool TooHot(double? tempC, int? marginC, int? maxC) => maxC is { } m && tempC >= m || marginC <= MarginStopC;
 
-    /// <summary>Why a run that stopped hot stopped, in words: the person's maxTempC, or the margin to the slowdown point.</summary>
+    /// <summary>Why a run that stopped hot stopped, in words: the person's maxTempC, or the margin to the maximum operating temperature.</summary>
     public static string HotWhy(double? tempC, int? maxC) => maxC is { } m && tempC >= m
         ? $"at the maxTempC of {m} °C asked for"
-        : $"within {MarginStopC} °C of NVIDIA's slowdown point";
+        : $"within {MarginStopC} °C of NVIDIA's maximum operating temperature";
 
     /// <summary>The verdict with the System log's word on it. A driver reset during the run is the card's failure whatever
     /// the exit code: every hang measured on the reference card was a driver reset (nvlddmkm 153) followed by exit code 2,

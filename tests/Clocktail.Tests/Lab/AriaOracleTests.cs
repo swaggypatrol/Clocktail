@@ -1,9 +1,56 @@
 using Bwt.Workloads;
+using Bwt.Contracts;
+using System.Text.Json;
+using Clocktail.Domain.Lab;
+using Clocktail.Lab;
+using Clocktail.Mcp;
 
 namespace Clocktail.Tests.Lab;
 
 public sealed class AriaOracleTests
 {
+    [Theory]
+    [InlineData(45, 30, 1.0, true, true)]
+    [InlineData(45, 10, 1.0, true, false)]
+    [InlineData(45, 35, 0.9, false, false)]
+    [InlineData(17, 14, 1.0, false, true)]
+    public void C01_report_preserves_checked_work_and_separates_oracle_success_from_dwell(
+        int seconds, int busy, double fraction, bool complete, bool dwell)
+    {
+        var run = new RunResult("c01", Outcome.Pass, new Execution(true, "CUDA", null, 1000, 1000, 1000, 0, 5,
+            busy * 1_000_000_000L, seconds * 1_000_000_000L, 40_000_000, null),
+            new Validation("cpu", 8192, CheckScope.Full, fraction, 0, 0, 0, 0, 0, null), 1000, null, null, []);
+        var start = DateTime.UnixEpoch;
+        var phase = C01Command.ReportPhase("pass", start, start.AddSeconds(seconds), 70, 1, 45, 5, 0, null, run);
+        var raw = JsonSerializer.SerializeToElement(new { verdict = "pass", pci = TuneFixture.Pci,
+            phases = new[] { phase }, reasons = Array.Empty<string>() }, BwtJson.Indented);
+        var read = raw.Deserialize<LabResult>(LabJson.Options)!;
+        var p = Assert.Single(read.Phases);
+        Assert.Equal(LabPhase.C01, p.Kind);
+        Assert.Equal(start, p.StartedUtc);
+        Assert.Equal(start.AddSeconds(seconds), p.FinishedUtc);
+        Assert.Equal(1000, p.Launches);
+        Assert.Equal(fraction == 1, p.OracleVerified);
+        Assert.Equal(dwell, p.VfWindows?.Count == 1);
+        var plan = LabTestPlan.Create("aria", seconds: 45);
+        Assert.Equal(complete, TuningTools.CompletedSchedule(plan, raw));
+        Assert.Equal(complete, plan.Stages[0].CoveredBy("c01", p.Seconds, p.Completed, p.Launches, p.ComparedLaunches,
+            p.OracleVerified == true));
+    }
+
+    [Fact]
+    public void Only_a_full_check_of_all_completed_C01_batches_can_confirm_a_trial()
+    {
+        var run = new RunResult("c01", Outcome.Pass, new Execution(true, "CUDA", null, 5, 5, 1000, 0, 5, 50_000_000,
+            60_000_000, 10_000_000, null), new Validation("cpu", 8192, CheckScope.Full, 1, 0, 0, 0, 0, 0, null), 5, null, null, []);
+        Assert.True(C01Command.FullOracle(run));
+        Assert.False(C01Command.FullOracle(run with { Batches = 6 }));
+        Assert.False(C01Command.FullOracle(run with { Execution = run.Execution with { GpuEventElapsedNs = null } }));
+        Assert.False(C01Command.FullOracle(run with { Validation = run.Validation with { FullyCheckedFraction = 0.99 } }));
+        Assert.False(C01Command.FullOracle(run with { Validation = run.Validation with { CheckScope = CheckScope.Sampled } }));
+        Assert.False(C01Command.FullOracle(run with { Validation = run.Validation with { StaleOrMissingCount = 1 } }));
+    }
+
     [Fact]
     public void Scalar_and_vector_oracles_agree_bit_for_bit()
     {

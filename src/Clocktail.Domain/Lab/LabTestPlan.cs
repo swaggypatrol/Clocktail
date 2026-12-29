@@ -2,13 +2,23 @@ using System.Globalization;
 
 namespace Clocktail.Domain.Lab;
 
-public sealed record LabStage(string Phase, double Seconds);
+public sealed record LabStage(string Phase, double Seconds)
+{
+    // The worker rounds phase durations to tenths. A verdict without the requested work
+    // cannot establish a target point, even when the child wrote a syntactically valid report.
+    public bool CoveredBy(string? kind, double? elapsed, bool completed, double? launches,
+        double? comparedLaunches, bool oracleVerified) =>
+        kind == Phase && completed && launches > 0 && elapsed >= Seconds - 0.051 &&
+        (Phase is not ("burn" or "light" or "pulse") || comparedLaunches > 0) &&
+        (Phase != "c01" || oracleVerified);
+}
 
 /// <summary>Goal-based test budgets, shared by the MCP entry and the isolated load process. Custom bare phase lists
 /// retain the old equal split; explicit phase:seconds schedules preserve each goal's own measurement time.</summary>
 public sealed record LabTestPlan(string Profile, int Seconds, IReadOnlyList<LabStage> Stages)
 {
-    public static readonly IReadOnlyList<string> Phases = ["burn", "light", "pulse", "solo", "leap", "memory", "latency", "l2"];
+    public const int MarginStopC = 2;
+    public static readonly IReadOnlyList<string> Phases = ["burn", "light", "pulse", "solo", "leap", "sweep", "memory", "latency", "l2"];
     public string PhaseArgument => string.Join(",", Stages.Select(s => s.Phase + ":" + s.Seconds.ToString("R", CultureInfo.InvariantCulture)));
 
     public static LabTestPlan Create(string? profile = null, string? phases = null, int? seconds = null)
@@ -32,11 +42,12 @@ public sealed record LabTestPlan(string Profile, int Seconds, IReadOnlyList<LabS
         LabStage[] stages = goal switch
         {
             "core" => [new("burn", 30), new("solo", 60), new("leap", 60)],
+            "vf" => [new("burn", 30), new("solo", 45), new("sweep", 60), new("pulse", 15)],
             "memory" => [new("memory", 60), new("latency", 30)],
             "uncore" => [new("l2", 30), new("memory", 30)],
             "all" => [new("burn", 30), new("solo", 60), new("leap", 60), new("memory", 60), new("latency", 30), new("l2", 30)],
             "symphony" => [new("c01", 180), new("burn", 30), new("solo", 60), new("leap", 60)],
-            _ => throw new ArgumentException("profile is core, memory, uncore, all, aria or symphony"),
+            _ => throw new ArgumentException("profile is core, vf, memory, uncore, all, aria or symphony"),
         };
         int minimum = (int)stages.Sum(s => s.Seconds), total = seconds ?? minimum;
         if (total < minimum) throw new ArgumentException($"the {goal} profile needs at least {minimum} s; omit seconds for that budget, or give custom phases for a shorter screening run");

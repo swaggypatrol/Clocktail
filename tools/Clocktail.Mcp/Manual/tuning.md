@@ -1,6 +1,8 @@
 # Running a session
 Trials are measured changes; a daily profile is an explicitly approved result for this GPU.
 
+For an automatic session, use `auto_tune` and follow `lab_status`. It requests its own consent. `manual method` explains the search and game retest. For manual trials, follow these steps.
+
 1. Read `card_report`, `card_settings` and `read_log`. Determine whether there is a user-owned daily profile or only a captured baseline.
 2. Obtain the user's agreement with `begin_session`.
 3. Choose a trial that serves the user's goal; tools take driver-reported ranges rather than another card's settings.

@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using Clocktail.Core.Gpu;
+using Clocktail.Domain.Power;
 using Clocktail.Domain.Profiles;
 using Clocktail.Domain.Rails;
+using Clocktail.Domain.Vf;
 using Clocktail.Hw;
 
 namespace Clocktail.Broker;
@@ -21,6 +23,15 @@ internal sealed class FlightSampler(GpuManager mgr, NvClient hw, IReadOnlyList<(
 
     public IReadOnlyDictionary<string, FlightRecorder> Recorders { get; } =
         gpus.ToDictionary(g => g.Id, _ => new FlightRecorder(FlightRecorder.DefaultKeep), StringComparer.OrdinalIgnoreCase);
+
+    // Read the clock table and the contemporaneous V/F status only on demand. A dead client expires on its own.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _domainsUntil = new(StringComparer.OrdinalIgnoreCase);
+    public IReadOnlyList<FlightSample> Recent(string id, bool domains)
+    {
+        if (!Recorders.TryGetValue(id, out var recorder)) return [];
+        if (domains) _domainsUntil[id] = Environment.TickCount64 + 15_000;
+        return recorder.Freeze();
+    }
 
     public async Task RunAsync(CancellationToken ct)
     {
@@ -54,7 +65,22 @@ internal sealed class FlightSampler(GpuManager mgr, NvClient hw, IReadOnlyList<(
                     look.Read(() => nvml!.PowerUsageMw(h)) / 1000.0,
                     look.Read(() => nvml!.TemperatureC(h)),
                     look.Read(() => nvml!.Utilization(h).Gpu),
-                    look.Read(() => nvml!.ThrottleReasons(h)));
+                    look.Read(() => nvml!.ThrottleReasons(h)), CoreUv: uv);
+                if (railRead && nvml != null && !nvml.Lost && _domainsUntil.TryGetValue(id, out long until) && Environment.TickCount64 < until)
+                {
+                    s = s with { EffectiveKhz = VfReader.CurrentEffectiveKhz(hw, session, uv),
+                        TempMarginC = nvml.MarginTemperatureC(h) };
+                    try
+                    {
+                        var clocks = PowerSplitReader.ReadClocks(hw, session);
+                        s = s with
+                        {
+                            XbarKhz = clocks.TryGetValue(AllClocksLayout.Xbar, out uint x) && x > 0 ? x : null,
+                            SysKhz = clocks.TryGetValue(AllClocksLayout.Sys, out uint y) && y > 0 ? y : null,
+                        };
+                    }
+                    catch (Exception e) when (e is InvalidOperationException or InvalidDataException or NvApiException) { }
+                }
                 int readMs = (int)sw.ElapsedMilliseconds;
                 var recorder = Recorders[id];
                 recorder.Add(s with { ReadMs = readMs });

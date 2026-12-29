@@ -84,6 +84,26 @@ public static class SystemLog
     public static string Query(string filter, DateTime sinceUtc) => string.Create(System.Globalization.CultureInfo.InvariantCulture,
         $"*[System[({filter}) and TimeCreated[@SystemTime>='{sinceUtc.ToUniversalTime():yyyy-MM-ddTHH:mm:ss.fffZ}']]]");
 
+    /// <summary>Only a matching application event can turn an observed exit into a reported game fault.
+    /// The XPath is fixed. Process names supplied by a client never become a query.</summary>
+    public static bool ApplicationFault(DateTime sinceUtc, Func<string, bool> matches)
+    {
+        const string filter = "Provider[@Name='Application Error'] and EventID=1000";
+        var query = EvtQuery(IntPtr.Zero, "Application", Query(filter, sinceUtc), QueryChannelPath);
+        if (query == IntPtr.Zero) return false;
+        try
+        {
+            var events = new IntPtr[1];
+            for (int i = 0; i < 64 && EvtNext(query, 1, events, 1000, 0, out uint n) && n == 1; i++)
+            {
+                try { if (matches(EventXml(events[0]))) return true; }
+                finally { EvtClose(events[0]); }
+            }
+            return false;
+        }
+        finally { EvtClose(query); }
+    }
+
     /// <summary>How many System events match <paramref name="filter"/> (an XPath over System, e.g.
     /// <see cref="DriverResetFilter"/>) since <paramref name="sinceUtc"/>, at most <paramref name="max"/>.</summary>
     /// <exception cref="InvalidOperationException">The System log could not be queried.</exception>

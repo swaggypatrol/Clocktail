@@ -20,7 +20,7 @@ public static class CrashEdge
             if (p.Outcome != Experiment.Crash || p.CrashUv is not { } uv || !Experiment.CurveChange(p.Change)) continue;
             int[] offsets;
             try { offsets = VfOffsets.Decode(p.Curve); } catch (FormatException) { continue; }
-            var at = curve.MinBy(c => Math.Abs((long)c.VoltageUv - uv))!;
+            var at = VfCurveSnapshot.Nearest(curve, uv)!;
             if (at.Index >= offsets.Length) continue;
             int off = offsets[at.Index];
             edge[at.Index] = edge.TryGetValue(at.Index, out var lowest) ? Math.Min(lowest, off) : off;
