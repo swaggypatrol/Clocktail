@@ -22,7 +22,7 @@ public sealed partial class TuningTools
         [Description("Window size lower bound per axis, 90..100; always covers at least 90 % of screen area.")] int windowPct = 90,
         [Description("Maximum internal resolution, 100..200 %. Default is selected from locked-baseline VRAM capacity.")] int? maxScale = null,
         [Description("Repeatable script seed; default random.")] int? seed = null,
-        [Description("Stop the test if the GPU reaches this temperature, °C. Omitted: the test makes no thermal stop of its own (it does not watch NVIDIA's slowdown margin); NVIDIA's own protection still slows the card.")] int? maxTempC = null,
+        [Description("Stop the test if the GPU reaches this temperature, °C. With a limit, also stop at 2 °C thermal margin or less. Omit for no thermal stop by the test.")] int? maxTempC = null,
         [Description("Purpose of the test, for the log.")] string? note = null) => Guard(() =>
     {
         if (minutes is < 1 or > MaxGameMinutes) throw new ArgumentException("minutes is 1..240");

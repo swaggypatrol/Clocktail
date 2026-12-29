@@ -3,6 +3,8 @@
 **Status: validated offline, and run on the reference RTX 5090 (2026-10-28, below).** It reproduced a known bad curve's
 hang and survived the same curve 15 MHz lower. A survival is evidence, never a proof of stability.
 
+**Automatic check.** After lab confirmation, [auto_tune](auto-tune.md) uses this same runner if Quake II RTX is installed. Finish the free demo setup in Steam first. The automatic check uses 120 credited seconds, a fixed seed, no card levers and the session temperature limit. Set `quakeRtx=false` to opt out. The standalone tool below has its own defaults.
+
 **It is optional.** It is the stand-in for the person's games while nobody is at the PC. When the person will play, their own
 games under `live_start` judge better, light settings included. The other judges stay as they are: nvgwls (`stress_test`) and
 the lab's `solo`/`leap` for the V/F curve; the lab's bandwidth with the core's real clock not falling for XBAR, its ratio,
@@ -24,7 +26,7 @@ No desktop-resolution change, input injection or modification of the person's ga
 
 Options: `minutes=1..240`, `patterns`, `gpu` (card levers), `windowPct`, `maxScale=100..200`, `seed`, `maxTempC` (1..120 C), `note`.
 Defaults: 10 minutes, all patterns except renderer restart, power/fans, random repeatable seed, and no thermal stop of the
-test's own (with no `maxTempC` it leaves temperature to NVIDIA's protection). Maximum internal
+test's own. With `maxTempC`, the test stops at the requested temperature or at 2 °C of thermal margin or less. Maximum internal
 resolution defaults to 200 % with at least 23 GiB VRAM, 150 % with at least 15 GiB, otherwise 125 %, from the locked snapshot.
 
 ## Installation

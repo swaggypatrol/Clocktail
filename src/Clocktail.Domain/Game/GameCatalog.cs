@@ -43,6 +43,20 @@ public static class QuakeLocator
     /// is not refused: what the test needs is checked in its answers at the start.</summary>
     public const string KnownSha256 = "b88891ed4aa71a79ad158840aaccc27a54aa0d992359a54696ac6905f5db57b3";
     public const string Variable = "CLOCKTAIL_Q2RTX";
+    public const int AutoSeconds = 120;
+    public const int AutoSeed = 1729;
+    public static readonly IReadOnlyList<string> AutoPatterns = [GameCatalog.Heavy, GameCatalog.Leap, GameCatalog.Burst, GameCatalog.Ramp];
+
+    public static string AutoPlan(bool enabled, Func<string?>? find = null, Func<string, bool>? hasData = null)
+    {
+        if (!enabled) return "disabled";
+        var exe = find == null ? Find() : find();
+        if (exe == null) return "not_installed";
+        string data = Path.Combine(Path.GetDirectoryName(exe)!, "baseq2");
+        return (hasData?.Invoke(data) ?? (Directory.Exists(data) && Directory.EnumerateFiles(data, "*.pak").Any()))
+            ? "planned" : "needs_setup";
+    }
+
     public const string SteamAppId = "1089130";
 
     /// <summary>q2rtx.exe: CLOCKTAIL_Q2RTX, else every Steam library (libraryfolders.vdf in Steam's own folder), else the

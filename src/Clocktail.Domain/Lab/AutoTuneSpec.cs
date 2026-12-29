@@ -30,6 +30,9 @@ public sealed record AutoTuneOptions(string? GameProcess = null, int GameMinutes
 public sealed record AutoTuneSpec(TuningCard Card, string Pci, AutoTuneOptions Options, DateTimeOffset Session,
     string Binding, IReadOnlyList<TuningFault> Faults)
 {
+    // Determined at approval. Installing a game later never expands an existing job.
+    public bool RunQuake { get; init; }
+
     // An older MCP did not request frame capture. Never infer consent from a missing
     // CompareGame on its job file when a newer lab reads the file.
     [System.Text.Json.Serialization.JsonRequired]

@@ -3,10 +3,12 @@ using System.Text.Json;
 using Clocktail.Domain.Broker;
 using Clocktail.Domain.Clocks;
 using Clocktail.Domain.Fps;
+using Clocktail.Domain.Game;
 using Clocktail.Domain.Lab;
 using Clocktail.Domain.Profiles;
 using Clocktail.Domain.Vf;
 using Clocktail.Lab;
+using Clocktail.Lab.Game;
 
 namespace Clocktail.Tests.Lab;
 
@@ -36,6 +38,33 @@ public class AutoTuneWorkflowTests : IDisposable
         public TuningCard Card = input.Card;
         public int GameFailures, GameTrials, Closed, Marked, Restores, Measurements;
         public int Captures, FrameStops, WarmMeasurement;
+        public int QuakeRuns;
+        public string? QuakeProblem;
+
+        protected override QuakeCheck RunQuake(ExperimentTrial trial, Action<QuakeCheck> progress)
+        {
+            Assert.False(_lease);
+            Assert.Equal(Session.Trial, trial);
+            Assert.Equal(LabResult.Pass, Status.Runs.Last().OracleVerdict);
+            ++QuakeRuns;
+            progress(new("running", "demo", 15));
+            Assert.Equal(15, Status.QuakeRtx!.Last().Seconds);
+            if (QuakeRuns == 1)
+            {
+                switch (QuakeProblem)
+                {
+                    case "crash": Crash(); return new("failed", Recorded: true);
+                    case "missing": return new("failed", Recorded: true);
+                    case "unrecorded": return new("failed");
+                    case "short": return new("passed", Seconds: 119);
+                    case "setup": return new("inconclusive");
+                    case "recovery": return new("inconclusive", RecoveryError: "still running");
+                    case "changed": Card = Card with { MemoryKhz = -5000 }; break;
+                    case "stop": File.WriteAllText(StopPath, ""); break;
+                }
+            }
+            return new("passed", Seconds: QuakeLocator.AutoSeconds);
+        }
         public int JumpMhz, JumpRuns;
         public bool SingleJump, NoRepeatedJumps, MissingSteps;
         public string? Preflight;
@@ -170,7 +199,7 @@ public class AutoTuneWorkflowTests : IDisposable
                     FrameStops++;
                     return Ok(new { stopped = Frames != "replaced" });
                 case "flight":
-                    if (_lease)
+                    if (_lease || spec.RunQuake && Session.Trial?.Change.Contains(" confirm ") == true)
                     {
                         _idleChecks++;
                         if (Preflight == "stop" && _idleChecks > 1) File.WriteAllText(StopPath, "");
@@ -296,13 +325,133 @@ public class AutoTuneWorkflowTests : IDisposable
     }
 
     private Rig Make(int gain = 30, int domains = 0, bool game = false, int budget = 3, bool odd = false, bool repair = false,
-        bool? compare = false, bool domainFault = false, int minutes = 1)
+        bool? compare = false, bool domainFault = false, int minutes = 1, bool quake = false)
     {
         var card = TuneFixture.Card(odd);
         var o = new AutoTuneOptions(game ? "demo" : null, minutes, budget, gain, domains, CompareGame: compare);
         TuningFault edge = new(TuneFixture.Now.AddDays(-1), 5, 950_000, 2205, 30_000, "game", true, card.Encoded);
         TuningFault[] faults = domainFault ? [edge with { Applies = false, BlocksDomains = true }] : repair ? [edge] : [];
-        return new(new(card, TuneFixture.Pci, o, TuneFixture.Now, TuningHistory.Binding(card, null), faults), _dir);
+        return new(new(card, TuneFixture.Pci, o, TuneFixture.Now, TuningHistory.Binding(card, null), faults) { RunQuake = quake }, _dir);
+    }
+
+    [Theory]
+    [InlineData(32768, 6144, 15, false)]
+    [InlineData(32768, 6144, 16, true)]
+    [InlineData(32768, 8193, 5, true)]
+    [InlineData(65536, 8193, 5, true)]
+    [InlineData(16384, 4097, 5, true)]
+    [InlineData(0, 4097, 0, true)]
+    public void Large_idle_desktops_can_keep_cached_memory_but_busy_cards_remain_excluded(int total, int used, int busy, bool shared)
+    {
+        var r = new LabResult("", "", 0, 0, default, default, [], LabResult.Pass, [], busy, (ulong)used, 2, TotalVramMib: (ulong)total);
+        Assert.Equal(shared, r.Shared);
+        Assert.True((r with { BusyAfterPct = 11 }).Shared);
+        Assert.True((r with { BusyBeforePct = null }).Shared);
+    }
+
+    private sealed class OneHotPoll(uint temp, int margin) : ISampler
+    {
+        private int _count;
+        public LabSample Read(double t, int phase) => ++_count == 1
+            ? new(t, phase, 200, temp, 2000, 1000, 90, MarginC: margin)
+            : new(t, phase, 200, 65, 2000, 1000, 90, MarginC: 15);
+        public void Dispose() { }
+    }
+
+    [Theory]
+    [InlineData(85, 8)]
+    [InlineData(80, 2)]
+    public void A_single_hot_poll_stays_visible_to_the_demo_runner(int temp, int margin)
+    {
+        using var sampler = new GameSampler(() => new OneHotPoll((uint)temp, margin), Path.Combine(_dir, "samples"), 85);
+        Assert.True(SpinWait.SpinUntil(() => sampler.All().Count >= 2, TimeSpan.FromSeconds(5)));
+        Assert.Contains("thermal stop", sampler.Failure);
+    }
+
+    [Fact]
+    public void Quake_detection_distinguishes_missing_content_from_a_missing_game()
+    {
+        Assert.Equal("disabled", QuakeLocator.AutoPlan(false, () => throw new Exception()));
+        Assert.Equal("not_installed", QuakeLocator.AutoPlan(true, () => null));
+        Assert.Equal("needs_setup", QuakeLocator.AutoPlan(true, () => "q2rtx.exe", _ => false));
+        Assert.Equal("planned", QuakeLocator.AutoPlan(true, () => "q2rtx.exe", _ => true));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Automatic_demo_only_tests_a_confirmed_candidate_and_does_not_claim_performance(bool installed)
+    {
+        var rig = Make(quake: installed);
+        Assert.True(rig.Run() == 0, rig.Status.Why);
+        Assert.Equal(installed ? 1 : 0, rig.QuakeRuns);
+        Assert.Equal(installed, rig.Status.Result!.QuakeValidated);
+        Assert.False(rig.Status.Result.GameValidated);
+        Assert.False(rig.Status.Result.PerformanceValidated);
+        Assert.Equal(0, rig.Marked);
+        if (installed) Assert.Equal(rig.Session.Trial!.Id, Assert.Single(rig.Status.QuakeRtx!).TrialId);
+    }
+
+    [Theory]
+    [InlineData("stop")]
+    [InlineData("short")]
+    [InlineData("changed")]
+    [InlineData("unrecorded")]
+    [InlineData("missing")]
+    [InlineData("setup")]
+    [InlineData("recovery")]
+    public void Missing_Quake_evidence_never_recommends_or_lowers_a_curve(string problem)
+    {
+        var rig = Make(quake: true);
+        rig.QuakeProblem = problem;
+        rig.Run();
+        Assert.Null(rig.Status.Result);
+        Assert.Equal(1, rig.QuakeRuns);
+        Assert.Empty(rig.Status.Faults);
+        if (problem == "recovery")
+        {
+            Assert.Equal(0, rig.Restores);
+            Assert.NotNull(rig.Status.RecoveryError);
+        }
+        else Assert.Equal(1, rig.Restores);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(30)]
+    public void A_bound_Quake_crash_retests_a_reduced_candidate(int domains)
+    {
+        var rig = Make(quake: true, domains: domains);
+        rig.QuakeProblem = "crash";
+        Assert.True(rig.Run() == 0, rig.Status.Why);
+        Assert.Equal(2, rig.QuakeRuns);
+        Assert.Equal(1, rig.Closed);
+        Assert.Equal(["failed", "passed"], rig.Status.QuakeRtx!.Select(q => q.State));
+        Assert.Equal(domains == 0 ? 22500 : 30000, rig.Status.Result!.DeltaKhz);
+        Assert.Equal(150000, rig.Status.Result.XbarOffsetKhz);
+        Assert.Equal(0, rig.Status.Result.SysOffsetKhz);
+        Assert.Equal(domains > 0, Assert.Single(rig.Status.Faults).BlocksDomains);
+    }
+
+    [Fact]
+    public void The_automatic_demo_does_not_replace_a_requested_four_pass_comparison()
+    {
+        var rig = Make(game: true, compare: true, quake: true);
+        Assert.True(rig.Run() == 0, rig.Status.Why);
+        Assert.Equal(1, rig.QuakeRuns);
+        Assert.Equal(4, rig.Captures);
+        Assert.True(rig.Status.Result!.QuakeValidated);
+        Assert.True(rig.Status.Result.PerformanceValidated);
+    }
+
+    [Fact]
+    public void An_inconclusive_core_does_not_start_a_game()
+    {
+        var rig = Make(quake: true);
+        rig.PartialOracle = true;
+        rig.Run();
+        Assert.Null(rig.Status.Result);
+        Assert.Equal(0, rig.QuakeRuns);
     }
 
     [Fact]

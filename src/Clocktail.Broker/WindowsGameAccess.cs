@@ -61,8 +61,10 @@ internal sealed class WindowsGameAccess(GpuManager manager, GpuDevice device, IG
     {
         if (!Identity.Validated && !File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Clocktail", "game-model-" + Identity.DeviceId.ToString("x8") + ".confirmed")))
             throw new NotSupportedException("confirm this unvalidated GPU model in the Clocktail window first");
-        if (manager.Nvml!.Utilization(device.NvmlHandle).Gpu > 50 || manager.Nvml.Memory(device.NvmlHandle).Used > 4UL << 30)
-            throw new InvalidOperationException("other work occupies the selected GPU; close it before the game test");
+        var busy = manager.Nvml!.Utilization(device.NvmlHandle).Gpu;
+        var memory = manager.Nvml.Memory(device.NvmlHandle);
+        if (busy > 50 || LabCard.BusyMemory(memory.Used >> 20, memory.Total >> 20, busy))
+            throw new InvalidOperationException($"other work occupies the selected GPU ({busy}% busy, {memory.Used >> 20} MiB in use). Close it before the game test");
     }
 
     /// <summary>Reads the restorable settings and, at the start of a run, the voltage-limited V/F top.</summary>

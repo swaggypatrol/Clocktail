@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Clocktail.Domain.Lab;
+using Clocktail.Domain.Platform;
 
 namespace Clocktail.Lab;
 
@@ -102,7 +103,7 @@ public sealed record LaneMismatch(int Sm, string Lane, int Blocks);
 
 public sealed record LabResult(string Device, string Pci, ulong BufferMib, int SmCount, DateTime StartedUtc, DateTime FinishedUtc,
     IReadOnlyList<PhaseResult> Phases, string Verdict, IReadOnlyList<string> Reasons, double? BusyBeforePct = null, ulong? OthersVramMib = null,
-    double? BusyAfterPct = null, string? Interrupted = null)
+    double? BusyAfterPct = null, string? Interrupted = null, ulong? TotalVramMib = null)
 {
     /// <summary>Why the run was cut short or never ran, when it was: the temperature limit, telemetry lost, a stop asked,
     /// the measuring process failing (no result, a hang with no driver reset). Such a run is inconclusive: it says nothing
@@ -110,12 +111,12 @@ public sealed record LabResult(string Device, string Pci, ulong BufferMib, int S
     public const string ByTemperature = "temperature", ByTelemetry = "telemetry", ByStop = "stopped", ByRunner = "runner";
 
     /// <summary>Other work shares the GPU, so speeds (bandwidth, latency, Gflop/s) are not the card's alone: other programs held
-    /// over 4 GiB of video memory before the lab started (a local AI model, a game; the desktop holds 1-2), kept it over half
+    /// more video memory than the idle allowance before the lab started, kept it over half
     /// busy before the load, or over <see cref="BusyAfterPct"/>'s 10 % just after it. Utilization is time, so it reads by the
     /// clock the GPU runs at: on the reference card the idle desktop read 12-15 % at idle clocks before a run and 2-3 % just
     /// after one, with the clocks still up; Windows' Mystify screen saver read 21-25 % there and cost the L2 test 19 % and
     /// DRAM 21 %. Bits are judged all the same.</summary>
-    public bool Shared => OthersVramMib > 4096 || BusyBeforePct > BusyBeforeMax || BusyAfterPct > BusyAfterMax;
+    public bool Shared => LabCard.BusyMemory(OthersVramMib, TotalVramMib, BusyBeforePct) || BusyBeforePct > BusyBeforeMax || BusyAfterPct > BusyAfterMax;
 
     public const double BusyBeforeMax = 50, BusyAfterMax = 10;
 

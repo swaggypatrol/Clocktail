@@ -18,10 +18,10 @@ public sealed record TuningCard(string Id, string? Vbios, string? Driver, VfMode
     IReadOnlyList<VfPoint> Points, VfLimits Limits, uint MinUv, uint MaxUv, int? MemoryKhz,
     TuneDomain? Xbar, TuneDomain? Sys)
 {
-    // Protocol 4 requires settings-based fault binding and repeated game controls. Protocol 3
-    // could accept a single A/B pair, so never start a new job with an older worker.
+    // Protocol 5 binds the optional Quake launch to the approved plan. Older workers
+    // could skip that check and still return a recommendation.
     // Check the wire value before deserialization so an older broker cannot inherit a local default.
-    public const int Protocol = 4;
+    public const int Protocol = 5;
     public int TuningProtocol => Protocol;
     public static bool Compatible(JsonElement? data) => data is { ValueKind: JsonValueKind.Object } r &&
         r.TryGetProperty(nameof(TuningProtocol), out var v) && v.ValueKind == JsonValueKind.Number &&

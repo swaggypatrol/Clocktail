@@ -179,6 +179,7 @@ public class AutoTuneRulesTests : IDisposable
         Assert.True(received.Options.CompareFrames);
         Assert.Throws<ArgumentException>((received with { Protocol = 2 }).Validate);
         Assert.Throws<ArgumentException>((received with { Protocol = 3 }).Validate);
+        Assert.Throws<ArgumentException>((received with { Protocol = 4 }).Validate);
         Assert.True(json.Remove("protocol"));
         Assert.Throws<JsonException>(() => json.Deserialize<AutoTuneSpec>(LabJson.Options));
     }

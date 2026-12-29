@@ -16,7 +16,7 @@ Setup shows its plan, backs up the selected clients' configurations and requests
 
 The default list contains 26 tools for inspection, V/F and memory trials, testing and recovery. For the full catalogue, including the curve editor, clock locks and game automation, run setup with `--full`. Manual stdio clients can launch `%LocalAppData%\Programs\Clocktail\clocktail-mcp.exe` with `--full`, or set `CLOCKTAIL_TOOLS=full`. Existing `--lite` setups continue to work.
 
-Use [`auto_tune`](docs/auto-tune.md) to search the working V/F curve and loaded XBAR/SYS clocks. Preview with `previewOnly=true`. Supply `gameProcess` and follow `lab_status` to compare the same scene against the starting settings. Check `result.performance_validated` for a gaming gain. Only a separately approved trial becomes daily.
+Use [`auto_tune`](docs/auto-tune.md) to search the working V/F curve and loaded XBAR/SYS clocks. Preview with `previewOnly=true`. If Quake II RTX is installed, complete its free demo setup once and close it. Clocktail automatically runs the foreground demo after lab confirmation unless you set `quakeRtx=false`. Supply `gameProcess` and follow `lab_status` to compare the same scene against the starting settings. Check `result.performance_validated` for a gaming gain. Only a separately approved trial becomes daily.
 
 To install the code from a pull request, download the `clocktail-pr-windows-setup` artifact from its Windows CI run and extract it. From that directory in PowerShell, use the enclosed package for both setup and verification.
 

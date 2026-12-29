@@ -742,7 +742,8 @@ public sealed partial class TuningTools
         if (Running() is { } running) throw new InvalidOperationException($"a lab job is running already ({Path.GetFileName(running)}): lab_status, or lab_stop");
         if (CardTaken()) throw new InvalidOperationException("a lab job is running already on this card: lab_status, or lab_stop");
         var look = card.Read();
-        if (look.Telemetry?.VramUsedBytes is > 4UL << 30 and var used)
+        if (look.Telemetry?.VramUsedBytes is { } used &&
+            LabCard.BusyMemory(used >> 20, look.Telemetry.VramTotalBytes >> 20, look.Telemetry.GpuUtilPercent))
             throw new InvalidOperationException($"other programs hold {used >> 20} MiB of video memory (a local AI model, a game): the job measures speed and needs the card to itself, so close them first");
         if (look.Telemetry?.GpuUtilPercent is > 50 and var u)
             throw new InvalidOperationException($"the GPU is {u} % busy with other work: the job measures speed, so close it first");
@@ -914,7 +915,7 @@ public sealed partial class TuningTools
                 foreach (var key in new[] { "reference", "candidate", "first_candidate", "repeat_reference" })
                     if (perf[key] is JsonObject trace) trace.Remove("blocks");
             }
-            foreach (string key in new[] { "runs", "comparisons", "faults" })
+            foreach (string key in new[] { "runs", "comparisons", "faults", "quake_rtx" })
                 if (s[key] is JsonArray list)
                 {
                     s[key + "_count"] = list.Count;

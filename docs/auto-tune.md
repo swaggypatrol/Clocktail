@@ -4,7 +4,7 @@
 
 ## 本地安装包
 
-使用同一个 Win64 包里的 MCP、Lab 和 Broker。旧版服务可用于只读预览。实际试验需要调优协议 4，以保证使用按设置匹配的故障记录和四轮游戏对照。以下命令在解压目录执行。
+使用同一个 Win64 包里的 MCP、Lab 和 Broker。旧版服务可用于只读预览。实际试验需要调优协议 5，以保证使用批准的光追计划、按设置匹配的故障记录和四轮游戏对照。以下命令在解压目录执行。
 
 ```powershell
 .\install-local.ps1 -Plan
@@ -34,9 +34,13 @@
 {"gameProcess":"dota2.exe","maxGainMhz":0,"domainGainMhz":0,"stepMhz":15}
 ```
 
-**仅实验室模式**。省略 `gameProcess`。默认参数为 `{}`。最终核心复测通过后会明确标记 `game_validated=false`。
+**默认流程**。传入 `{}`，省略 `gameProcess`。实验室确认通过后，如果检测到已安装的 Quake II RTX，程序会自动启动离线演示，累计 120 秒有效前台渲染再退出。演示包含光追重载、轻重切换、突发负载和分辨率变化，使用独立游戏配置，不改变功耗、风扇或频率锁。未安装时直接跳过。仅做实验室验证请传 `{"quakeRtx":false}`。
 
-1. 先关闭游戏，通过 `lab_status` 查看进度。指定游戏并搜索增益时，按提示依次在起始配置 A1、候选 B1、恢复的起始配置 A2、复测候选 B2 下运行同一场景。每轮只在提示时退出。B2 通过对照后继续游玩。比较不通过可以提前结束。已知有问题的起始配置跳过对照，只做修复验证。工具不会启动、关闭或操控游戏。详见[游戏性能判定](game-tuning.zh-CN.md)。
+预览中的 `quake_rtx.state` 显示 `planned`、`not_installed`、`needs_setup` 或 `disabled`。请先在 Steam 完成免费演示内容的首次设置并正常退出。自动启动只支持已核对的 1.8.0 构建。其他版本可关闭自动启动，另用 `game_test`。部分型号首次运行需在本机确认。运行中的游戏不会被接管。
+
+`lab_status.quake_rtx` 单独记录各次演示的进度和结果。只有核实恢复且匹配当前试验的崩溃才进入回退流程。混合候选先撤销时钟域增益，核心候选按最小有效步长回退，重新做实验室和光追验证。热停、取消、丢失证据或恢复未确认均不推荐。演示通过只计作 `result.quake_validated`，不会代替指定游戏的 `game_validated` 或 `performance_validated`。
+
+1. 先关闭游戏，通过 `lab_status` 查看进度。指定游戏并搜索增益时，按提示依次在起始配置 A1、候选 B1、恢复的起始配置 A2、复测候选 B2 下运行同一场景。每轮只在提示时退出。B2 通过对照后继续游玩。比较不通过可以提前结束。已知有问题的起始配置跳过对照，只做修复验证。指定游戏的对照仍需手动操作，自动光追演示单独运行。详见[游戏性能判定](game-tuning.zh-CN.md)。
 2. 游戏闪退时，程序核对后台记录或 Windows 应用程序错误中的进程名、PID 与时间。若确实崩溃却没有系统事件，可在该次试验仍有效时立即调用 `mark_crash`。已自动记录的故障无需再次标记。正常退出、读数丢失和试验被替换均不会被判为稳定。
 3. 确认故障后，按提示关闭仍在运行的游戏。等待核心复测完成，再按提示重新进入游戏。每次尝试都重新累计负载时间。首次等待游戏最多 30 分钟，每次尝试总时限为 30 分钟加上目标游戏时长的三倍。
 4. 运行中可用 `lab_stop` 取消。取消或失败后查看 `recovery_error`。有恢复错误时先核对 `card_report` 并处理恢复，暂缓新试验。已完成的任务用 `back_to_daily` 恢复。
@@ -53,6 +57,7 @@
 | `maxTempC` | 85 | 允许指定 40–100 °C。驱动温度余量降到 2 °C 或更低也停止 |
 | `gameMinutes` | 20 | 每次游戏验证需要累计的有效前台负载分钟，1–240 |
 | `gameProcess` | 省略 | 进程名，可带 .exe，不能包含路径 |
+| `quakeRtx` | true | 检测到已安装的 Quake II RTX 时自动运行前台演示 |
 | `compareGame` | 自动 | 指定游戏且至少一项增益上限大于零时开启。设为 false 只检查游戏稳定性 |
 
 自动调优在每次写入和每次启动负载之前，最多等待 90 秒。开始时核心温度需比上限低至少 12 °C，驱动报告的温度余量若可读则需至少 10 °C，利用率不超过 50%。`cooldown_seconds` 记录累计等待秒数。实测温度距上限只剩 2 °C 或驱动温度余量不超过 4 °C 时，停止继续升频，过热候选不获推荐。这些是本工具的筛查阈值。
@@ -71,4 +76,4 @@
 
 ## English quick start
 
-Call `auto_tune` with `{"previewOnly":true}` for a read-only plan. Start with the game closed. Supply `gameProcess` and follow `lab_status` to play the starting settings and candidate twice each (A1/B1/A2/B2). Disable frame generation and dynamic resolution. Each pass measures two consecutive 36-second windows. Use `compareGame=false` for stability only or set both gain limits to zero for repair only. After a confirmed core fault the working curve moves down by one realizable 7.5 or 15 MHz step. The next pass must revisit the failed point. Use `lab_stop` to cancel. An empty `result` means there is no recommendation. Only `result.performance_validated=true` supports a measured gaming gain. A successful trial stays temporary until separate approval through `preview_daily` and `keep_as_daily`. Use `back_to_daily` to revert.
+Call `auto_tune` with `{"previewOnly":true}` for a read-only plan. Start with games closed. A confirmed candidate gets 120 credited seconds of foreground Quake II RTX if installed. Complete Steam’s free demo setup first. Use `quakeRtx=false` to disable automatic launch. Check `result.quake_validated` separately. Supply `gameProcess` and follow `lab_status` to play the starting settings and candidate twice each (A1/B1/A2/B2). Disable frame generation and dynamic resolution. Each pass measures two consecutive 36-second windows. Use `compareGame=false` for stability only or set both gain limits to zero for repair only. After a confirmed core fault the working curve moves down by one realizable 7.5 or 15 MHz step. The next pass must revisit the failed point. Use `lab_stop` to cancel. An empty `result` means there is no recommendation. Only `result.performance_validated=true` supports a measured gaming gain. A successful trial stays temporary until separate approval through `preview_daily` and `keep_as_daily`. Use `back_to_daily` to revert.

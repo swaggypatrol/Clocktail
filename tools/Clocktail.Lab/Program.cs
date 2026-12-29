@@ -94,7 +94,7 @@ try
             var finished = DateTime.UtcNow;
             Thread.Sleep(1000);   // the utilization window past the lab's own last launch
             var r = new LabResult(engine.Name, engine.PciBusId, engine.MemoryBufferBytes >> 20, engine.SmCount, started, finished, results, verdict, reasons, busy,
-                vramTotal > 0 ? vramUsed >> 20 : null, Busy(), verdict == LabResult.Inconclusive ? runner.InterruptedBy : null);
+                vramTotal > 0 ? vramUsed >> 20 : null, Busy(), verdict == LabResult.Inconclusive ? runner.InterruptedBy : null, vramTotal >> 20);
             string json = JsonSerializer.Serialize(r, LabJson.Options);
             if (O("json") is { } path) File.WriteAllText(path, json); else Console.WriteLine(json);
             return r.ExitCode;

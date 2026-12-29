@@ -26,7 +26,7 @@ public abstract class LabJob(string stableId, string pci, int graceSeconds, stri
     /// <summary>Who runs this job and since when, rewritten every minute: lab_status and lab_stop find a live job by it, not
     /// by how fresh its status is (a measurement can wait 10 minutes for a screen saver without a new step).</summary>
     public string AlivePath => Path.Combine(jobDir, "alive.json");
-    protected bool StopAsked => File.Exists(StopPath);
+    protected virtual bool StopAsked => File.Exists(StopPath);
     protected string JobDir => jobDir;
     /// <summary>This program (clocktail-lab.exe), for the job's own child processes.</summary>
     protected string LabExe => labExe;

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using Clocktail.Domain.Broker;
 using Clocktail.Domain.Fps;
+using Clocktail.Domain.Game;
 using Clocktail.Domain.Lab;
 using Clocktail.Domain.Profiles;
 using Clocktail.Domain.Vf;
@@ -13,9 +14,9 @@ namespace Clocktail.Mcp;
 public sealed partial class TuningTools
 {
     [McpServerTool(Name = "auto_tune", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false),
-     Description("One RTX 50 trial session. Search V/F and measured XBAR/SYS clocks. With gameProcess, compare delivered FPS and frame pacing against a reference before accepting a gain. Confirmed crashes trigger shape-preserving 7.5 or 15 MHz backoff and a retest. Follow lab_status or cancel with lab_stop. Keeping a temporary trial needs separate approval. " + AsksItself)]
+     Description("One RTX 50 trial session. Search V/F and measured XBAR/SYS clocks. Automatically run a foreground Quake II RTX check if installed. With gameProcess, compare delivered FPS and frame pacing against a reference before accepting a gain. Confirmed crashes trigger shape-preserving 7.5 or 15 MHz backoff and a retest. Follow lab_status or cancel with lab_stop. Keeping a temporary trial needs separate approval. " + AsksItself)]
     public Task<string> AutoTune(McpServer server,
-        [Description("Optional game executable name, e.g. dota2.exe. Begin with it closed and follow lab_status to play the same scene on request. Omit for lab-only confirmation.")] string? gameProcess = null,
+        [Description("Optional game executable name, e.g. dota2.exe. Begin with it closed and follow lab_status to play the same scene on request. Omit to skip manual game comparison.")] string? gameProcess = null,
         [Description("Required foreground time under GPU load for each trial, 1..240 minutes.")] int gameMinutes = 20,
         [Description("Stop at this many recorded failures in the new session, 1..20.")] int maxCrashes = 3,
         [Description("Search up to this many MHz above the starting working curve. 0 checks and repairs only.")] int maxGainMhz = 150,
@@ -24,6 +25,7 @@ public sealed partial class TuningTools
         [Description("Temperature stop in degrees Celsius, 40..100. Default 85. The thermal margin stop also applies.")] int maxTempC = 85,
         [Description("Read the card and replay matching records without starting a session, job or GPU load.")] bool previewOnly = false,
         [Description("Defaults to true for gameProcess with a gain search. Capture A1/B1/A2/B2 on the same scene using pinned PresentMon. False checks game stability only. A known unsafe starting curve is repaired without replaying it.")] bool? compareGame = null,
+        [Description("Run the installed Quake II RTX demo in the foreground for 120 credited seconds per confirmed candidate. Skips absent installations. Set false for no automatic game launch.")] bool quakeRtx = true,
         [Description(ConfirmCode)] string? confirm = null, CancellationToken cancellationToken = default)
     {
         string? name = gameProcess?.Trim();
@@ -32,14 +34,21 @@ public sealed partial class TuningTools
             stepMhz switch { 7.5 => VfTuning.Half, 15 => VfTuning.Whole, _ => 0 }, maxTempC, compareGame);
         try { options.Validate(); }
         catch (ArgumentException e) { return Task.FromResult(Out(new { success = false, error = e.Message })); }
-        if (previewOnly) return Task.FromResult(Guard(() => AutoPlan(options, true)));
-        var play = name == null ? "Lab confirmation only." : $"Observe {name}.exe for {gameMinutes} loaded foreground minutes per attempt.";
+        string quake;
+        try { quake = QuakeLocator.AutoPlan(quakeRtx); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        { return Task.FromResult(Out(new { success = false, error = e.Message })); }
+        if (previewOnly) return Task.FromResult(Guard(() => AutoPlan(options, true, quake)));
+        if (quake == "needs_setup") return Task.FromResult(Out(new { success = false, error =
+            "Finish Quake II RTX's free demo setup in Steam and close it, or request quakeRtx=false." }));
+        var play = name == null ? "No manual game comparison." : $"Observe {name}.exe for {gameMinutes} loaded foreground minutes per attempt.";
+        if (quake == "planned") play += $" Launch and close the installed Quake II RTX offline demo in the foreground for {QuakeLocator.AutoSeconds} credited seconds per confirmed candidate, without changing power, fans or Boost Lock.";
         if (options.CompareFrames) play += $" Capture frames for this process with PresentMon. Repeat the same scene on starting settings and candidate twice each (A1/B1/A2/B2), {GameBenchmark.PlaySeconds} measured seconds per pass. Close the game on request. An unsafe starting curve will be repaired without a performance claim.";
         return Asked(server, $"Start a new automatic tuning session from this GPU's current settings. Test up to +{maxGainMhz} MHz on the working V/F curve and +{domainGainMhz} MHz each on XBAR and SYS. " +
             $"Use matching crash records and back off by {stepMhz} MHz{(stepMhz == 7.5 ? " or 15 MHz if necessary" : "")} per failure. " +
             $"Stop at {maxCrashes} failures or {maxTempC} °C. {play} A driver reset or game crash can interrupt your work. " +
             "Leave a successful trial active until you restore or keep it. Your daily profile will not be changed.",
-            confirm, cancellationToken, () => AutoPlan(options, false));
+            confirm, cancellationToken, () => AutoPlan(options, false, quake));
     }
 
     private static void RequireAutoLab(string exe)
@@ -59,7 +68,7 @@ public sealed partial class TuningTools
             throw new InvalidOperationException($"auto_tune requires a matching lab (tuning protocol {TuningCard.Protocol})");
     }
 
-    private string AutoPlan(AutoTuneOptions options, bool preview)
+    private string AutoPlan(AutoTuneOptions options, bool preview, string quake)
     {
         using var starting = preview ? null : StartLock();
         string? exe = preview ? null : JobPreflight(requireSession: false).Exe;
@@ -81,6 +90,8 @@ public sealed partial class TuningTools
         var daily = profile.Result is { } res && res.TryGetProperty("profile", out var saved)
             ? saved.Deserialize<DailyProfile>() : DailyProfile.Load(DailyProfile.PathBeside(data));
         var faults = TuningHistory.Read(current, data, daily);
+        var quakePlan = new { state = quake, seconds = quake == "planned" ? QuakeLocator.AutoSeconds : 0,
+            next = quake == "needs_setup" ? "Complete Steam's free demo setup and close Quake II RTX, or set quakeRtx=false." : null };
         var search = new CurveSearch(current, faults, options);
         var repair = search.Initial();
         if (preview)
@@ -91,7 +102,7 @@ public sealed partial class TuningTools
             return Out(new
             {
                 success = true, preview_only = true, written = WriteOutcome.None, matching_broker = ready,
-                required_tuning_protocol = TuningCard.Protocol,
+                required_tuning_protocol = TuningCard.Protocol, quake_rtx = quakePlan,
                 compare_game = options.CompareFrames, repair_only = repair != null,
                 game_benchmark = !options.CompareFrames || repair != null ? null : new
                 {
@@ -115,7 +126,7 @@ public sealed partial class TuningTools
             });
         }
         current.Verify(current, current.Encoded, null, null);
-        if (options.GameProcess is { } game)
+        foreach (var game in new[] { options.GameProcess, quake == "planned" ? "q2rtx" : null }.OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase))
         {
             var active = Process.GetProcessesByName(game);
             try
@@ -134,11 +145,11 @@ public sealed partial class TuningTools
         }));
         if (!begin.Ok || begin.Result is not { } result) return Reply(begin);
         var session = result.GetProperty("experiment").GetProperty("StartedAt").GetDateTimeOffset();
-        var spec = new AutoTuneSpec(current, card.PciBusId, options, session, TuningHistory.Binding(current, daily), faults);
+        var spec = new AutoTuneSpec(current, card.PciBusId, options, session, TuningHistory.Binding(current, daily), faults) { RunQuake = quake == "planned" };
         var (job, dir, detached) = StartJob(exe!, "auto", "auto-tune", spec);
         return Out(new
         {
-            started = true, job, dir, first_point = search.FirstPoint, initial_delta_mhz = repair?.DeltaKhz / 1000.0 ?? 0,
+            started = true, job, dir, quake_rtx = quakePlan, first_point = search.FirstPoint, initial_delta_mhz = repair?.DeltaKhz / 1000.0 ?? 0,
             compare_game = options.CompareFrames, repair_only = repair != null,
             matching_records = faults.Count(f => f.Applies), detached = detached ? null : StaysInJob,
             next = "Follow lab_status. Start the requested game only when prompted. lab_stop cancels and restores the original settings. A completed trial needs preview_daily and approval to keep.",

@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text.Json;
 using Clocktail.Domain.Broker;
 using Clocktail.Domain.Game;
+using Clocktail.Domain.Lab;
 using Clocktail.Domain.Platform;
 using Clocktail.Domain.Profiles;
 
@@ -40,16 +41,16 @@ public sealed class GameSampler : IDisposable
     private IReadOnlyList<uint>? _graphicsPids;
     private string? _failure;
 
-    public GameSampler(string pci, string path) : this(() => new NvmlSampler(pci), path) { }
+    public GameSampler(string pci, string path, int? thermalLimit = null) : this(() => new NvmlSampler(pci), path, thermalLimit) { }
 
-    public GameSampler(Func<ISampler> open, string path)
+    public GameSampler(Func<ISampler> open, string path, int? thermalLimit = null)
     {
         _out = new StreamWriter(path, append: true) { AutoFlush = true };
-        _thread = new Thread(() => Loop(open)) { IsBackground = true, Name = "game-sampler" };
+        _thread = new Thread(() => Loop(open, thermalLimit)) { IsBackground = true, Name = "game-sampler" };
         _thread.Start();
     }
 
-    private void Loop(Func<ISampler> open)
+    private void Loop(Func<ISampler> open, int? thermalLimit)
     {
         try
         {
@@ -60,7 +61,13 @@ public sealed class GameSampler : IDisposable
             {
                 var s = nvml.Read(0, 0);
                 var g = new GameSample(DateTime.UtcNow, s.SmMhz, s.MemMhz, s.BoardW, s.LimitW, s.TempC, s.UtilPct, s.PState);
-                lock (_all) _all.Add(g);
+                lock (_all)
+                {
+                    _all.Add(g);
+                    // Latch even a single hot poll between the runner's checks.
+                    if (thermalLimit != null && (s.TempC >= thermalLimit || s.MarginC <= LabTestPlan.MarginStopC))
+                        _failure ??= $"thermal stop at {s.TempC} °C, margin {s.MarginC} °C";
+                }
                 _out.WriteLine(JsonSerializer.Serialize(g, GameTest.Line));
                 if (g.At >= nextProcesses)
                 {
@@ -127,6 +134,11 @@ public sealed class GameTest(GameSpec spec, string jobDir, string lab, Action<st
 {
     internal static readonly JsonSerializerOptions Line = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
 
+    internal Func<bool>? ParentStop { get; init; }
+    internal Action<GameStatus>? Progress { get; init; }
+    internal GameStatus? LastStatus { get; private set; }
+    protected override bool StopAsked => base.StopAsked || ParentStop?.Invoke() == true;
+
     private readonly DateTime _started = DateTime.UtcNow;
     private GamePlan? _plan;
     private GameRunner? _runner;
@@ -178,6 +190,7 @@ public sealed class GameTest(GameSpec spec, string jobDir, string lab, Action<st
             using var lease = Hold(log);
             if (lease == null)
                 return Finish(StopAsked ? GameStatus.Stopped : GameStatus.Failed, null, StopAsked ? "stopped (lab_stop)" : $"another run held the card for {LeaseWaitMinutes} minutes", null);
+            if (StopAsked) return Finish(GameStatus.Stopped, "stopped", "stopped before game registration", null);
             var begin = GameBroker("begin", new(Pci: spec.Pci, SessionAt: spec.SessionAt, TrialAt: spec.TrialAt, Levers: spec.Levers));
             if (begin is not { Ok: true, Result: { } result } || !result.TryGetProperty("baseline", out var b))
             {
@@ -220,7 +233,7 @@ public sealed class GameTest(GameSpec spec, string jobDir, string lab, Action<st
             _frames = Writer("frames.jsonl");
             _steps = Writer("steps.jsonl");
             _events = Writer("events.jsonl");
-            _sampler = new GameSampler(spec.Pci, Path.Combine(JobDir, "samples.jsonl"));
+            _sampler = new GameSampler(spec.Pci, Path.Combine(JobDir, "samples.jsonl"), spec.MaxTempC);
 
             _home = QuakeInstall.MakeHome(JobDir);
             int port = QuakeInstall.FreePort();
@@ -232,6 +245,7 @@ public sealed class GameTest(GameSpec spec, string jobDir, string lab, Action<st
             var registered = GameBroker("launch", new(ProcessId: _game.Id, ProcessStartedAt: new DateTimeOffset(_game.StartTime.ToUniversalTime())));
             if (registered is not { Ok: true }) throw new InvalidOperationException(registered?.Error ?? "game process registration was not confirmed: it was not resumed");
             _loadStarted = DateTime.UtcNow;
+            if (StopAsked) throw new OperationCanceledException("stopped before game launch");
             launch.Resume();
             Desktop.StayAwake();
             Broker("note", Inv($"game_test started: Quake II RTX, {spec.Seconds / 60.0:0.#} min, seed {spec.Seed}, patterns [{string.Join(", ", spec.Patterns)}], levers [{string.Join(", ", spec.Levers)}], {_window!.Words} ({RunId})") + (spec.Note != null ? $". Purpose: {spec.Note}" : ""));
@@ -284,6 +298,7 @@ public sealed class GameTest(GameSpec spec, string jobDir, string lab, Action<st
     {
         if (DriverResets() is > 0 and var resets)
             outcome = outcome with { End = GameEnd.Failed, FailKind = GameOutcome.Reset, Why = $"a target GPU reset ({resets}); {outcome.Why}" };
+        _halt ??= _sampler?.Failure;
         if (_halt != null && outcome.End != GameEnd.Failed)
             outcome = outcome with { End = GameEnd.Unjudged, Why = outcome.Why + "; " + _halt };
         if (_home != null) outcome = outcome.AfterGameLog(QuakeInstall.LogTail(_home, 64));
@@ -433,14 +448,16 @@ public sealed class GameTest(GameSpec spec, string jobDir, string lab, Action<st
     {
         if (doing != null) _doing = doing;
         var last = _runner?.Results.TakeLast(8).Select(s => (object)new { s.Index, s.Pattern, s.Name, s.Credited, fps = s.FpsP50, scale = s.ScaleMax, s.Note }).ToList() ?? [];
-        SaveStatus(new GameStatus(RunId, state, _started, DateTime.UtcNow, result, why, next, spec.Seconds, Math.Round(_runner?.Credited ?? 0, 1),
+        LastStatus = new GameStatus(RunId, state, _started, DateTime.UtcNow, result, why, next, spec.Seconds, Math.Round(_runner?.Credited ?? 0, 1),
             state == GameStatus.Running ? _doing : null, _window?.Words, _build, spec.Patterns, spec.Levers, _plan?.Epochs ?? [], _applied,
             perPattern, coverage, cardStats, last, trialInForce, recorded, new
             {
                 baseline = Path.Combine(JobDir, "baseline.json"), log = Path.Combine(JobDir, "sweep.log"), plan = Path.Combine(JobDir, "plan.json"), steps = Path.Combine(JobDir, "steps.jsonl"),
                 frames = Path.Combine(JobDir, "frames.jsonl"), samples = Path.Combine(JobDir, "samples.jsonl"),
                 game_log = _home != null ? Path.Combine(_home, "baseq2", "logs", "console.log") : null,
-            }, _recoveryError));
+            }, _recoveryError);
+        SaveStatus(LastStatus);
+        Progress?.Invoke(LastStatus);
     }
 
     /// <summary>The real world: the game over rcon, its process and window, the System log, NVML, the service.</summary>

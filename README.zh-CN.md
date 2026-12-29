@@ -16,7 +16,7 @@ npx -y clocktail@latest setup
 
 默认列出 26 个工具，覆盖读卡、V/F 与显存调试、测试和恢复。需要曲线编辑器、频率锁或自动游戏测试时，用 `--full` 再运行一次 setup。手动配置的客户端可以用 `--full` 启动 `%LocalAppData%\Programs\Clocktail\clocktail-mcp.exe`，也可以设置 `CLOCKTAIL_TOOLS=full`。已有的 `--lite` 配置继续有效。
 
-用 [`auto_tune`](docs/auto-tune.md) 一键搜索工作段 V/F 曲线，按负载下的实测频率联调 XBAR 和 SYS。`previewOnly=true` 只读预览。指定 `gameProcess` 后按 `lab_status` 提示复现同一场景，对照[实际游戏表现](docs/game-tuning.zh-CN.md)。核心故障按最小有效步长保形回退并复测。通过后保留临时试验，保存为 Daily 需另行批准。
+用 [`auto_tune`](docs/auto-tune.md) 一键搜索工作段 V/F 曲线，按负载下的实测频率联调 XBAR 和 SYS。`previewOnly=true` 只读预览。已安装 Quake II RTX 的用户请先完成免费演示内容的首次设置并退出。实验室确认后会自动运行前台光追演示，未安装时跳过，可用 `quakeRtx=false` 关闭。指定 `gameProcess` 后按 `lab_status` 提示复现同一场景，对照[实际游戏表现](docs/game-tuning.zh-CN.md)。核心故障按最小有效步长保形回退并复测。通过后保留临时试验，保存为 Daily 需另行批准。
 
 若要安装某个 PR 中的代码，从该 PR 的 Windows CI 下载并解压 `clocktail-pr-windows-setup`。在解压目录打开 PowerShell，用同一个安装包完成安装和校验。
 

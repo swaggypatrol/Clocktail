@@ -8,7 +8,7 @@ begin_session asks for trial consent. Persistent changes (stock, load_daily, loa
 Encoding, identity, concurrency and readback checks remain; do not invent another tuning envelope.
 
 ## Automatic tuning
-Use auto_tune with previewOnly=true for a read-only plan. A run asks for its own session consent. Start with the game closed. With gameProcess and a gain search, follow lab_status to play a reference, close the game when prompted and repeat the same scene in A1/B1/A2/B2 order. Use lab_stop to cancel. Only result.performance_validated=true supports a measured game gain. A null result names nothing. A successful trial is temporary. Show preview_daily and ask separately before keep_as_daily.
+Use auto_tune with previewOnly=true for a read-only plan. A run asks for its own session consent. Start with the game closed. If installed, Quake II RTX runs automatically in front for 120 credited seconds after auto_tune lab confirmation. Complete Steam’s free demo setup first. Use quakeRtx=false to opt out. Check result.quake_validated separately. With gameProcess and a gain search, follow lab_status to play a reference, close the game when prompted and repeat the same scene in A1/B1/A2/B2 order. Use lab_stop to cancel. Only result.performance_validated=true supports a measured game gain. A null result names nothing. A successful trial is temporary. Show preview_daily and ask separately before keep_as_daily.
 
 ## Manual workflow
 1. Use card_report for status and show its table and curve. Marks are advisory. If several supported GPUs are present, have the user set CLOCKTAIL_GPU_PCI to the intended PCI address for both the MCP server and the Clocktail service. Reconnect and verify the address before tuning.

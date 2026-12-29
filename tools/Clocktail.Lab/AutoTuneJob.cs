@@ -21,13 +21,13 @@ public sealed record GamePerformance(bool Requested, double FrameSeconds, string
     GameTrace? FirstCandidate = null, GameTrace? RepeatReference = null, string? Pass = null);
 public sealed record TunePoint(int Point, double Mv, double OffsetMhz, double EffectiveMhz, double GainMhz);
 public sealed record TuneResult(string Curve, int FirstPoint, int DeltaKhz, int? XbarOffsetKhz, int? SysOffsetKhz,
-    string TrialId, bool GameValidated, IReadOnlyList<TunePoint> WorkingCurve, bool PerformanceValidated = false);
+    string TrialId, bool GameValidated, IReadOnlyList<TunePoint> WorkingCurve, bool PerformanceValidated = false, bool QuakeValidated = false);
 public sealed record TuneStatus(string Job, string State, DateTime StartedUtc, DateTime UpdatedUtc, string Stage,
     string? Why, string? Next, IReadOnlyList<CoreRun> Runs, IReadOnlyList<Comparison> Comparisons,
     IReadOnlyList<TuningFault> Faults, TuneResult? Result, RecordingResult? FailureRecording,
     double LoadedGameSeconds, double RevisitedSeconds, string? RecoveryError, int RemainingCrashes,
     IReadOnlyList<string> SkippedDomains, LoadClocks? GameClocks, IReadOnlyDictionary<int, double> RevisitedByPoint,
-    IReadOnlyDictionary<uint, double> RevisitedByRailUv, GamePerformance? Performance = null, int CooldownSeconds = 0);
+    IReadOnlyDictionary<uint, double> RevisitedByRailUv, GamePerformance? Performance = null, int CooldownSeconds = 0, IReadOnlyList<QuakeCheck>? QuakeRtx = null);
 
 /// <summary>One card mutex from baseline through game play. Only a successful, verified trial may remain
 /// active. A daily profile change always goes through the separate preview and approval flow.</summary>
@@ -128,6 +128,16 @@ public partial class AutoTuneJob : UncoreTune
                 }
                 if (Warm(confirmed)) return End(SweepStatus.Done, "insufficient thermal headroom at confirmation");
                 if (confirmed.Verdict != LabResult.Pass) throw new InvalidOperationException(confirmed.Detail);
+                if (!QuakePassed(best))
+                {
+                    if (best != _domains.Start)
+                    {
+                        _skipped.Add("Quake II RTX failed with changed domains. Reverted XBAR and SYS");
+                        best = _domains.Start;
+                    }
+                    else Lower(_lastFaultPoint);
+                    continue;
+                }
                 if (_spec.Options.GameProcess != null)
                 {
                     var failedAt = PlayCandidate(ref best);
@@ -163,9 +173,10 @@ public partial class AutoTuneJob : UncoreTune
                 CheckStop();
                 if (_spec.Options.GameProcess is { } game) MarkGame(game, _trial!);
                 _result = new(_curve, _search.FirstPoint, _search.DeltaKhz, _live.Xbar?.OffsetKhz,
-                    _live.Sys?.OffsetKhz, _trial!.Id!, _spec.Options.GameProcess != null, ResultPoints(), _decision?.Verdict == GameDecision.Win);
+                    _live.Sys?.OffsetKhz, _trial!.Id!, _spec.Options.GameProcess != null, ResultPoints(), _decision?.Verdict == GameDecision.Win, _spec.RunQuake);
                 return End(SweepStatus.Done, _result.PerformanceValidated ? "both game trials beat both references and the final loaded stability window passed"
                     : _result.GameValidated ? "the requested loaded game window passed. No performance gain claimed"
+                    : _result.QuakeValidated ? "V/F, C01 and Quake II RTX passed. Other games and performance gains remain unverified."
                     : "V/F sample and independent C01 checks passed on the measured loads. Uncovered points and games are untested.");
             }
         }
@@ -322,7 +333,8 @@ public partial class AutoTuneJob : UncoreTune
         CheckStop();
         using var held = Hold(_log) ?? throw new InvalidOperationException("measurement lease unavailable");
         Save(SweepStatus.Running, null, stage);
-        Put(setting, setting == _domains.Start ? "core" : "combined");
+        Put(setting, setting == _domains.Start ? "core" :
+            stage == "confirm" && _spec.RunQuake ? "game domains" : "combined");
         var trial = _trial!;
         var before = _live;
         bool confirm = stage == "confirm";
@@ -599,14 +611,15 @@ public partial class AutoTuneJob : UncoreTune
             _gameClocks, _revisitedByPoint, _revisitedByRail,
             new(_spec.Options.CompareFrames, _frameSeconds, _performanceNote, _reference, _candidate, _decision, _gameComparisons,
                 _firstCandidate, _repeatReference, _pass),
-            _cooldownSeconds));
+            _cooldownSeconds, _quake));
     }
 
     private int End(string state, string why)
     {
+        if (_recovery != null) state = SweepStatus.Failed;
         if (_gameComparisons.LastOrDefault() is { Status: "pending" } last)
             _gameComparisons[^1] = last with { Status = _result?.PerformanceValidated == true ? "validated" : "incomplete" };
-        if ((state != SweepStatus.Done || _result == null) && Wrote)
+        if ((state != SweepStatus.Done || _result == null) && Wrote && _recovery == null)
         {
             try
             {
