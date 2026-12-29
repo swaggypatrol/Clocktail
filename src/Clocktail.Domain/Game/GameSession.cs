@@ -11,15 +11,41 @@ namespace Clocktail.Domain.Game;
 /// <summary>The settings to restore, independent regional curve displacement, and the starting V/F ceiling.</summary>
 public sealed record GameSnapshot(GpuTarget Target, string Curve, uint PowerMw, uint MinPowerMw, int? TopMhz,
     ulong? VramBytes, IReadOnlyList<ProfileWrite> Cells, uint? NvvddMaxUv = null, uint? TopUv = null,
-    IReadOnlyList<long>? EffectiveCoreOffsetsKhz = null)
+    IReadOnlyList<long>? EffectiveCoreOffsetsKhz = null, IReadOnlyList<int>? RegionalBasesKhz = null)
 {
     public static string Id(ProfileWrite w) => w.Kind + "/" + w.Key;
 
     /// <summary>Compares settings and effective displacement while allowing the observed ceiling to change.</summary>
     public bool Same(GameSnapshot other) => Target == other.Target && Curve == other.Curve && PowerMw == other.PowerMw && MinPowerMw == other.MinPowerMw
         && Cells.OrderBy(Id).SequenceEqual(other.Cells.OrderBy(Id))
-        && (EffectiveCoreOffsetsKhz == null ? other.EffectiveCoreOffsetsKhz == null
-            : other.EffectiveCoreOffsetsKhz != null && EffectiveCoreOffsetsKhz.SequenceEqual(other.EffectiveCoreOffsetsKhz));
+        && SameEffective(other);
+
+    private bool SameEffective(GameSnapshot other)
+    {
+        var a = EffectiveCoreOffsetsKhz;
+        var b = other.EffectiveCoreOffsetsKhz;
+        if (a == null || b == null) return a == null && b == null;
+        if (a.SequenceEqual(b)) return true;
+        // Half-bin rounding and a plateau held by its left neighbour can change effective
+        // displacement as the stock bases move. Require exact controls AND independently
+        // reproduce each changed displacement on both temperature-specific base tables.
+        if (RegionalBasesKhz is not { } cold || other.RegionalBasesKhz is not { } hot ||
+            cold.Count != a.Count || hot.Count != a.Count || a.Count != b.Count ||
+            !int.TryParse(Cells.FirstOrDefault(c => c.Kind == "pstates20" && c.Key == "core")?.Value,
+                NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int global)) return false;
+        int[] offsets;
+        try { offsets = VfOffsets.Decode(Curve); } catch (FormatException) { return false; }
+        if (offsets.Length != a.Count) return false;
+        var first = VfEffectiveCurve.Predict(cold, offsets);
+        var second = VfEffectiveCurve.Predict(hot, offsets);
+        for (int i = 0; i < a.Count; ++i)
+        {
+            if (a[i] == b[i]) continue;
+            if (cold[i] <= 0 || hot[i] <= 0 || a[i] != first[i] + global - cold[i] ||
+                b[i] != second[i] + global - hot[i]) return false;
+        }
+        return true;
+    }
 }
 
 /// <summary>Implemented only inside the card host. Verification precedes every snapshot; tests supply fake transports.</summary>

@@ -12,6 +12,24 @@ namespace Clocktail.Tests.Domain;
 /// <summary>The actual durable card-host transaction with fake hardware/transport; no vendor DLL is loaded.</summary>
 public class GameSessionTests
 {
+    [Fact]
+    public void Thermal_half_steps_and_plateaus_require_exact_driver_landings_on_both_tables()
+    {
+        using var w = new World();
+        w.Cells["pstates20/core"] = "0";
+        w.Cells["vf/core"] = "7500,0";
+        var cold = w.Read() with { RegionalBasesKhz = [1500000, 1500000], EffectiveCoreOffsetsKhz = [7000, 7000] };
+        var hot = cold with { RegionalBasesKhz = [1492000, 1492000], EffectiveCoreOffsetsKhz = [0, 0] };
+        Assert.True(cold.Same(hot));
+        Assert.True(hot.Same(cold));
+        Assert.False(cold.Same(hot with { EffectiveCoreOffsetsKhz = [0, 1000] }));
+        Assert.False(cold.Same(hot with { RegionalBasesKhz = null }));
+        Assert.False(cold.Same(hot with { RegionalBasesKhz = [1492000] }));
+        Assert.False(cold.Same(hot with { Curve = "0*2" }));
+        Assert.False(cold.Same(hot with { PowerMw = hot.PowerMw - 1 }));
+        Assert.False((cold with { EffectiveCoreOffsetsKhz = [7000, 8000] }).Same(hot));
+    }
+
     private sealed class World : IGameAccess, IDisposable
     {
         public readonly string Dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ct-game-session-" + Guid.NewGuid().ToString("N"));

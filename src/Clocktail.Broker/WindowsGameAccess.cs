@@ -96,7 +96,8 @@ internal sealed class WindowsGameAccess(GpuManager manager, GpuDevice device, IG
         var top = maxUv is > 0 ? Limiter.CurveTop(curve.Points, maxUv) : null;
         return new(Identity, encoded, power.CapMw ?? wall, power.Board.MinMw, (int?)(top?.EffectiveKhz / 1000),
             manager.Nvml!.Memory(device.NvmlHandle).Total, cells.Values.OrderBy(GameSnapshot.Id).ToList(), maxUv, top?.VoltageUv,
-            curve.Mode == VfMode.Regional ? curve.Points.Select(VfEffectiveCurve.Displacement).ToArray() : null);
+            curve.Mode == VfMode.Regional ? curve.Points.Select(VfEffectiveCurve.Displacement).ToArray() : null,
+            curve.Mode == VfMode.Regional ? curve.Points.Select(p => checked((int)p.BaseKhz)).ToArray() : null);
     }
 
     /// <summary>Reads the optional coverage reference while preserving a latched handle loss.</summary>
