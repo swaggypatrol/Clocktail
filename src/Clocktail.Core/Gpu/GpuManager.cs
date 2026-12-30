@@ -60,7 +60,7 @@ public sealed class GpuManager : IDisposable
                 string name = nvml.Name(h);
                 inventory.Add((pci.BusId, name));
                 var cc = nvml.ComputeCapability(h);
-                if (cc != (12, 0)) continue;
+                if (GpuFamilies.FromComputeCapability(cc.Major, cc.Minor) == null) continue;
                 var pnp = GpuTarget.Match(present, pci.BusId, pci.DeviceId, pci.SubSystemId);
                 var target = new GpuTarget(PciAddress.Parse(pci.BusId)!.Value.ToString(), name, pci.DeviceId, pci.SubSystemId,
                     cc.Major, cc.Minor, pnp.InstanceId, present.Count(p => p.Nvidia), present.Count);

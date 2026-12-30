@@ -70,7 +70,7 @@ public sealed partial class Card : IDisposable
     }
 
     /// <summary>GpuManager has already selected and identified one supported card by PCI address. Never fall back.</summary>
-    public static GpuDevice? Pick(IReadOnlyList<GpuDevice> gpus) => gpus.Count == 1 && gpus[0].Target is { Major: 12, Minor: 0 } ? gpus[0] : null;
+    public static GpuDevice? Pick(IReadOnlyList<GpuDevice> gpus) => gpus.Count == 1 && gpus[0].Target is { Family: not null } ? gpus[0] : null;
 
     [GeneratedRegex(@"RTX\s*50\d\d")]
     private static partial Regex Rtx50Regex();

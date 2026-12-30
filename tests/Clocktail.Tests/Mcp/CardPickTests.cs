@@ -6,11 +6,18 @@ namespace Clocktail.Tests.Mcp;
 
 public class CardPickTests
 {
-    private static GpuDevice Gpu(int i, string name, bool verified = false) => new()
+    private static GpuDevice Gpu(int i, string name, bool verified = false, int major = 12, int minor = 0) => new()
     {
         Identity = new GpuIdentity(i, name, "", 0, 0, 0, 0, (uint)i, 0), NvapiHandle = i + 1,
-        Target = verified ? new GpuTarget($"0000:{i:x2}:00.0", name, 0x2b8510de, 0, 12, 0, "PnP", 1, 1) : null,
+        Target = verified ? new GpuTarget($"0000:{i:x2}:00.0", name, 0x2b8510de, 0, major, minor, "PnP", 1, 1) : null,
     };
+
+    [Fact]
+    public void An_identified_card_of_either_family_is_accepted_and_another_architecture_is_not()
+    {
+        Assert.Equal("NVIDIA GeForce RTX 4090", Card.Pick([Gpu(0, "NVIDIA GeForce RTX 4090", true, 8, 9)])!.Identity.Name);
+        Assert.Null(Card.Pick([Gpu(0, "NVIDIA GeForce RTX 3090", true, 8, 6)]));
+    }
 
     [Fact]
     public void Only_one_already_identified_card_is_accepted_without_model_or_ordinal_fallback()
